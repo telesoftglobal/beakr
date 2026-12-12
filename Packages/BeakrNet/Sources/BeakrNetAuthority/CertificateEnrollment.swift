@@ -318,8 +318,8 @@ public enum CertificateEnrollmentResponseVerifier {
         guard response.expiresAtMilliseconds > response.issuedAtMilliseconds else {
             throw CertificateEnrollmentResponseError.invalidValidityWindow
         }
-        let validity = response.expiresAtMilliseconds - response.issuedAtMilliseconds
-        guard request.requestedValiditySeconds <= UInt64(Int64.max / 1_000),
+        let (validity, overflow) = response.expiresAtMilliseconds.subtractingReportingOverflow(response.issuedAtMilliseconds)
+        guard !overflow, request.requestedValiditySeconds <= UInt64(Int64.max / 1_000),
               validity <= Int64(request.requestedValiditySeconds) * 1_000 else {
             throw CertificateEnrollmentResponseError.excessiveValidity
         }
@@ -443,11 +443,13 @@ public actor CertificateEnrollmentValidator {
               request.challenge.environment == environment else {
             throw CertificateEnrollmentError.wrongEnvironment
         }
+        let (challengeLifetime, challengeLifetimeOverflow) = request.challenge.expiresAtMilliseconds
+            .subtractingReportingOverflow(request.challenge.issuedAtMilliseconds)
         guard request.challenge.nonce.count == 32,
               request.challenge.nonce.contains(where: { $0 != 0 }),
               request.challenge.expiresAtMilliseconds > request.challenge.issuedAtMilliseconds,
-              request.challenge.expiresAtMilliseconds - request.challenge.issuedAtMilliseconds
-                <= Int64(Self.maximumChallengeLifetime * 1_000) else {
+              !challengeLifetimeOverflow,
+              challengeLifetime <= Int64(Self.maximumChallengeLifetime * 1_000) else {
             throw CertificateEnrollmentError.invalidChallenge
         }
 

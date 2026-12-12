@@ -309,17 +309,17 @@ struct HostServicesTests {
         await registry.publishNetworkInfo(.init(ipv4Address: "192.0.2.1"))
         let transport = AcknowledgementTestTransport()
         _ = try await registry.admit(transport: transport, remoteNodeID: remote, sessionID: session)
-        for _ in 0..<1000 where await transport.sent.isEmpty {
+        for _ in 0..<1000 where !(await transport.sent.contains { $0.payloadType == ControlMessageType.peerNetworkInfo.rawValue }) {
             try await Task.sleep(for: .milliseconds(1))
         }
-        let first = try #require(await transport.sent.first)
+        let first = try #require(await transport.sent.first { $0.payloadType == ControlMessageType.peerNetworkInfo.rawValue })
         guard case .peerNetworkInfo(_, let info) = try ControlCodec().decode(envelope: first) else {
             Issue.record("Admission must send the cached local report")
             return
         }
         #expect(info.ipv4Address == "192.0.2.1")
         await registry.publishNetworkInfo(.init(ipv4Address: "192.0.2.2"))
-        let last = try #require(await transport.sent.last)
+        let last = try #require(await transport.sent.last { $0.payloadType == ControlMessageType.peerNetworkInfo.rawValue })
         guard case .peerNetworkInfo(_, let changed) = try ControlCodec().decode(envelope: last) else {
             Issue.record("Address changes must be sent")
             return

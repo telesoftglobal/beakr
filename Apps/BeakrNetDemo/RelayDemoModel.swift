@@ -70,6 +70,7 @@ final class RelayDemoModel {
 
     private var identity: NodeIdentity?
     private var transport: RelayTransport?
+    private var connectedNetworkID: NetworkID?
     private var receiveTask: Task<Void, Never>?
     private var diagnosticTask: Task<Void, Never>?
     private var sequenceNumber: UInt64 = 0
@@ -202,6 +203,7 @@ final class RelayDemoModel {
             status = "Connecting"
             try await transport.connect()
             self.transport = transport
+            connectedNetworkID = credential.claims.networkID
             await lifecycle.register(transport)
             status = "Online"
             lastConnectedAt = .now
@@ -225,6 +227,7 @@ final class RelayDemoModel {
             await transport.close()
         }
         transport = nil
+        connectedNetworkID = nil
         status = "Offline"
         lastDisconnectedAt = .now
         record("Disconnected", kind: .status)
@@ -253,12 +256,14 @@ final class RelayDemoModel {
     func sendPing() async {
         guard let identity,
               let transport,
+              let connectedNetworkID,
               let destinationUUID = UUID(uuidString: destinationNodeID) else {
             return
         }
 
         sequenceNumber += 1
         let envelope = BeakrNetEnvelope(
+            networkID: connectedNetworkID,
             sessionID: sessionID,
             sourceNodeID: identity.nodeID,
             destinationNodeID: NodeID(rawValue: destinationUUID),

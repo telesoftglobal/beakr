@@ -28,6 +28,7 @@
 /* End PBXContainerItemProxy section */
 
 /* Begin PBXFileReference section */
+		363AE63330B3C553006789B3 /* KeychainScopeHost.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = KeychainScopeHost.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		36FE2D5C3070DBEC005E9350 /* Beakr.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Beakr.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		36FE2D693070DBED005E9350 /* BeakrTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = BeakrTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		36FE2D733070DBED005E9350 /* BeakrUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = BeakrUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -58,6 +59,11 @@
 /* End PBXFileSystemSynchronizedBuildFileExceptionSet section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
+		363AE63430B3C553006789B3 /* KeychainScopeHost */ = {
+			isa = PBXFileSystemSynchronizedRootGroup;
+			path = KeychainScopeHost;
+			sourceTree = "<group>";
+		};
 		364ECA483070E73200E3FB7A /* BeakrUITests */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
@@ -83,6 +89,11 @@
 /* End PBXFileSystemSynchronizedRootGroup section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		363AE63030B3C553006789B3 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			files = (
+			);
+		};
 		36FE2D593070DBEC005E9350 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			files = (
@@ -109,6 +120,7 @@
 				364ECA4B3070E73900E3FB7A /* BeakrTests */,
 				36FE2D5E3070DBEC005E9350 /* Beakr */,
 				36FE2D5D3070DBEC005E9350 /* Products */,
+				363AE63430B3C553006789B3 /* KeychainScopeHost */,
 			);
 			sourceTree = "<group>";
 		};
@@ -118,6 +130,7 @@
 				36FE2D5C3070DBEC005E9350 /* Beakr.app */,
 				36FE2D693070DBED005E9350 /* BeakrTests.xctest */,
 				36FE2D733070DBED005E9350 /* BeakrUITests.xctest */,
+				363AE63330B3C553006789B3 /* KeychainScopeHost.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -125,6 +138,24 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		363AE63230B3C553006789B3 /* KeychainScopeHost */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 363AE63B30B3C555006789B3 /* Build configuration list for PBXNativeTarget "KeychainScopeHost" */;
+			buildPhases = (
+				363AE62F30B3C553006789B3 /* Sources */,
+				363AE63030B3C553006789B3 /* Frameworks */,
+				363AE63130B3C553006789B3 /* Resources */,
+			);
+			buildRules = (
+			);
+			fileSystemSynchronizedGroups = (
+				363AE63430B3C553006789B3 /* KeychainScopeHost */,
+			);
+			name = KeychainScopeHost;
+			productName = KeychainScopeHost;
+			productReference = 363AE63330B3C553006789B3 /* KeychainScopeHost.app */;
+			productType = "com.apple.product-type.application";
+		};
 		36FE2D5B3070DBEC005E9350 /* Beakr */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 36FE2D7B3070DBED005E9350 /* Build configuration list for PBXNativeTarget "Beakr" */;
@@ -193,9 +224,12 @@
 			isa = PBXProject;
 			attributes = {
 				BuildIndependentTargetsInParallel = 1;
-				LastSwiftUpdateCheck = 2700;
+				LastSwiftUpdateCheck = 2720;
 				LastUpgradeCheck = 2700;
 				TargetAttributes = {
+					363AE63230B3C553006789B3 = {
+						CreatedOnToolsVersion = 27.2;
+					};
 					36FE2D5B3070DBEC005E9350 = {
 						CreatedOnToolsVersion = 27.0;
 					};
@@ -229,11 +263,17 @@
 				36FE2D5B3070DBEC005E9350 /* Beakr */,
 				36FE2D683070DBED005E9350 /* BeakrTests */,
 				36FE2D723070DBED005E9350 /* BeakrUITests */,
+				363AE63230B3C553006789B3 /* KeychainScopeHost */,
 			);
 		};
 /* End PBXProject section */
 
 /* Begin PBXResourcesBuildPhase section */
+		363AE63130B3C553006789B3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			files = (
+			);
+		};
 		36FE2D5A3070DBEC005E9350 /* Resources */ = {
 			isa = PBXResourcesBuildPhase;
 			files = (
@@ -252,6 +292,11 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXSourcesBuildPhase section */
+		363AE62F30B3C553006789B3 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			files = (
+			);
+		};
 		36FE2D583070DBEC005E9350 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			files = (
@@ -283,6 +328,92 @@
 /* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
+		363AE63C30B3C555006789B3 /* Debug configuration for PBXNativeTarget "KeychainScopeHost" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = KeychainScopeHost/KeychainScopeHost.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				GENERATE_INFOPLIST_FILE = YES;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphoneos*]" = UIStatusBarStyleDefault;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphonesimulator*]" = UIStatusBarStyleDefault;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.2;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
+				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.beakr.experimental.KeychainScopeHost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				XROS_DEPLOYMENT_TARGET = 27.2;
+			};
+			name = Debug;
+		};
+		363AE63D30B3C555006789B3 /* Release configuration for PBXNativeTarget "KeychainScopeHost" */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME = AccentColor;
+				CODE_SIGN_ENTITLEMENTS = KeychainScopeHost/KeychainScopeHost.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_PREVIEWS = YES;
+				ENABLE_USER_SELECTED_FILES = readonly;
+				GENERATE_INFOPLIST_FILE = YES;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphoneos*]" = YES;
+				"INFOPLIST_KEY_UILaunchScreen_Generation[sdk=iphonesimulator*]" = YES;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphoneos*]" = UIStatusBarStyleDefault;
+				"INFOPLIST_KEY_UIStatusBarStyle[sdk=iphonesimulator*]" = UIStatusBarStyleDefault;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad = "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 27.2;
+				LD_RUNPATH_SEARCH_PATHS = "@executable_path/Frameworks";
+				"LD_RUNPATH_SEARCH_PATHS[sdk=macosx*]" = "@executable_path/../Frameworks";
+				MACOSX_DEPLOYMENT_TARGET = 27.0;
+				MARKETING_VERSION = 1.0;
+				PRODUCT_BUNDLE_IDENTIFIER = net.beakr.experimental.KeychainScopeHost;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				REGISTER_APP_GROUPS = YES;
+				SDKROOT = macosx;
+				STRING_CATALOG_GENERATE_SYMBOLS = YES;
+				SUPPORTED_PLATFORMS = macosx;
+				SWIFT_APPROACHABLE_CONCURRENCY = YES;
+				SWIFT_DEFAULT_ACTOR_ISOLATION = MainActor;
+				SWIFT_EMIT_LOC_STRINGS = YES;
+				SWIFT_UPCOMING_FEATURE_MEMBER_IMPORT_VISIBILITY = YES;
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2,7";
+				XROS_DEPLOYMENT_TARGET = 27.2;
+			};
+			name = Release;
+		};
 		36FE2D793070DBED005E9350 /* Debug configuration for PBXProject "Beakr" */ = {
 			isa = XCBuildConfiguration;
 			buildSettings = {
@@ -336,6 +467,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "";
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
@@ -392,6 +524,7 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
+				INFOPLIST_KEY_NSCameraUsageDescription = "";
 				LOCALIZATION_PREFERS_STRING_CATALOGS = YES;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
@@ -425,7 +558,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Beakr/Info.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Beakr uses the camera to scan secure network invitations from an authoritative device.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -483,7 +615,6 @@
 				GENERATE_INFOPLIST_FILE = YES;
 				INFOPLIST_FILE = Beakr/Info.plist;
 				INFOPLIST_KEY_NSCameraUsageDescription = "Beakr uses the camera to scan secure network invitations from an authoritative device.";
-				INFOPLIST_KEY_NSLocalNetworkUsageDescription = "";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -620,6 +751,14 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
+		363AE63B30B3C555006789B3 /* Build configuration list for PBXNativeTarget "KeychainScopeHost" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				363AE63C30B3C555006789B3 /* Debug configuration for PBXNativeTarget "KeychainScopeHost" */,
+				363AE63D30B3C555006789B3 /* Release configuration for PBXNativeTarget "KeychainScopeHost" */,
+			);
+			defaultConfigurationName = Release;
+		};
 		36FE2D573070DBEC005E9350 /* Build configuration list for PBXProject "Beakr" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (

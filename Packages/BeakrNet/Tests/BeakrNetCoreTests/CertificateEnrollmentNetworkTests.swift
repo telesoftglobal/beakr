@@ -24,6 +24,22 @@ struct CertificateEnrollmentNetworkTests {
         ])
     }
 
+    @Test("The client rejects an overflowing challenge lifetime")
+    func rejectsExtremeChallenge() async throws {
+        let fixture = try NetworkEnrollmentFixture()
+        let challenge = CertificateEnrollmentChallenge(authorityID: fixture.authority.authorityID,
+            environment: "development", nonce: Data(repeating: 7, count: 32),
+            issuedAtMilliseconds: .min, expiresAtMilliseconds: .max)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let transport = FixtureExtremeChallengeTransport(body: try encoder.encode(challenge))
+        let client = try CertificateEnrollmentNetworkClient(transport: transport, identity: fixture.identity,
+            credential: fixture.credential, environment: "development", requestedValidity: 86_400)
+        await #expect(throws: CertificateEnrollmentNetworkError.invalidChallenge) {
+            try await client.renewCertificate()
+        }
+    }
+
     @Test("A successful enrollment publishes membership before returning")
     func publishesMembership() async throws {
         let publisher = RecordingMembershipPublisher()
@@ -127,6 +143,13 @@ struct CertificateEnrollmentNetworkTests {
                 trustedAuthorityCertificateDER: Data("not-a-certificate".utf8)
             )
         }
+    }
+}
+
+private struct FixtureExtremeChallengeTransport: CertificateEnrollmentHTTPTransport {
+    let body: Data
+    func send(_ request: CertificateEnrollmentHTTPRequest) async throws -> CertificateEnrollmentHTTPResponse {
+        CertificateEnrollmentHTTPResponse(statusCode: 200, body: body)
     }
 }
 

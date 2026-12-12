@@ -47,6 +47,19 @@ struct SessionTests {
         #expect(try await session.accept(envelope) == .duplicate)
     }
 
+    @Test("A wrong source does not consume the message identity")
+    func wrongSourceDoesNotConsumeIdentity() async throws {
+        let local = NodeID(), peer = NodeID(), sessionID = SessionID(), messageID = MessageID()
+        let session = BeakrNetSession(id: sessionID, networkID: .test, localNodeID: local, remoteNodeID: peer)
+        let wrong = BeakrNetEnvelope(messageID: messageID, networkID: .test, sessionID: sessionID,
+            sourceNodeID: NodeID(), destinationNodeID: local, sequenceNumber: 1, payloadType: "ping", payload: Data())
+        let valid = BeakrNetEnvelope(messageID: messageID, networkID: .test, sessionID: sessionID,
+            sourceNodeID: peer, destinationNodeID: local, sequenceNumber: 1, payloadType: "ping", payload: Data())
+        #expect(try await session.accept(wrong) == .wrongSource)
+        #expect(try await session.accept(valid) == .accepted)
+        #expect(try await session.accept(valid) == .duplicate)
+    }
+
     @Test("An acknowledgement removes a pending delivery")
     func acknowledgementRemovesPendingDelivery() async throws {
         let localNodeID = NodeID()

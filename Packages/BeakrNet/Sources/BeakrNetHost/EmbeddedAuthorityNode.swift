@@ -24,11 +24,36 @@ public actor EmbeddedAuthorityNode {
     private var runtimeSecretsURL: URL?
     private var pendingServer: EmbeddedAuthorityHTTPSServer?
     private var isStarting = false
+    private var isStopping = false
+    private var administrationOpen = false
+    private var administrationInFlight = 0
+    private var administrationDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    private var startupDrainWaiters: [CheckedContinuation<Void, Never>] = []
+    private var stopWaiters: [CheckedContinuation<Void, Never>] = []
     private var lifecycleGeneration: UInt64 = 0
     private var endpointPublisher: PersistentAuthorityEndpointPublisher?
     private var publishedRecord: SignedAuthorityEndpoint?
     private var endpointRenewalTask: Task<Void, Never>?
     private let runtimeEndpoint = AuthorityRuntimeEndpoint()
+#if DEBUG
+    private var beforeRenameForTesting: (@Sendable () async -> Void)?
+    private var beforeStartupCheckpointForTesting: (@Sendable () async -> Void)?
+    private var beforeListenerStartForTesting: (@Sendable () async -> Void)?
+
+    func setBeforeListenerStartForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeListenerStartForTesting = hook
+    }
+
+    func isStoppingForTesting() -> Bool { isStopping }
+
+    func setBeforeStartupCheckpointForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeStartupCheckpointForTesting = hook
+    }
+
+    func setBeforeRenameForTesting(_ hook: (@Sendable () async -> Void)?) {
+        beforeRenameForTesting = hook
+    }
+#endif
 
     public init(
         bundleURL: URL,
@@ -52,12 +77,17 @@ public actor EmbeddedAuthorityNode {
     }
 
     public func start(pkcs12Password: String) async throws {
-        guard server == nil, !isStarting else { throw EmbeddedAuthorityNodeError.alreadyRunning }
+        guard server == nil, !isStarting, !isStopping else { throw EmbeddedAuthorityNodeError.alreadyRunning }
         guard !pkcs12Password.isEmpty else { throw EmbeddedAuthorityNodeError.missingPassword }
         isStarting = true
         lifecycleGeneration += 1
         let generation = lifecycleGeneration
-        defer { isStarting = false }
+        defer {
+            isStarting = false
+            let waiters = startupDrainWaiters
+            startupDrainWaiters.removeAll()
+            for waiter in waiters { waiter.resume() }
+        }
         switch try AuthorityKeyRotationInstaller.recover(bundleURL: bundleURL) {
         case .none:
             break
@@ -84,6 +114,9 @@ public actor EmbeddedAuthorityNode {
             ledgerURL: bundleURL.appendingPathComponent(NetworkBootstrap.trustLedgerFilename)
         )
         try await trust.refreshRevocationSnapshot()
+#if DEBUG
+        await beforeStartupCheckpointForTesting?()
+#endif
         try checkStart(generation)
         let secretsURL = FileManager.default.temporaryDirectory.appendingPathComponent(
             "beakrnet-authority-runtime-\(UUID().uuidString)",
@@ -247,6 +280,10 @@ public actor EmbeddedAuthorityNode {
             networkID: manifest.profile.networkID
         )
         pendingServer = proposed
+#if DEBUG
+        await beforeListenerStartForTesting?()
+#endif
+        try checkStart(generation)
         try await proposed.start()
         try checkStart(generation)
         let publisher = try PersistentAuthorityEndpointPublisher.open(
@@ -270,6 +307,7 @@ public actor EmbeddedAuthorityNode {
         self.trust = trust
         self.enrollmentCoordinator = enrollmentCoordinator
         self.localAuthorizationGrants = localAuthorizationGrants
+        administrationOpen = true
         runtimeSecretsURL = secretsURL
         endpointRenewalTask = Task { [weak self] in
             while !Task.isCancelled {
@@ -288,6 +326,12 @@ public actor EmbeddedAuthorityNode {
     }
 
     public func stop() async {
+        if isStopping {
+            await withCheckedContinuation { stopWaiters.append($0) }
+            return
+        }
+        isStopping = true
+        administrationOpen = false
         lifecycleGeneration += 1
         let renewal = endpointRenewalTask
         endpointRenewalTask = nil
@@ -295,8 +339,14 @@ public actor EmbeddedAuthorityNode {
         await renewal?.value
         await pendingServer?.stop()
         pendingServer = nil
+        if isStarting {
+            await withCheckedContinuation { startupDrainWaiters.append($0) }
+        }
         await server?.stop()
         server = nil
+        if administrationInFlight > 0 {
+            await withCheckedContinuation { administrationDrainWaiters.append($0) }
+        }
         endpointPublisher = nil
         publishedRecord = nil
         runtimeEndpoint.set(nil)
@@ -307,6 +357,24 @@ public actor EmbeddedAuthorityNode {
             try? FileManager.default.removeItem(at: runtimeSecretsURL)
             self.runtimeSecretsURL = nil
         }
+        isStopping = false
+        let waiters = stopWaiters
+        stopWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
+    }
+
+    private func beginAdministration() throws {
+        try Task.checkCancellation()
+        guard administrationOpen else { throw EmbeddedAuthorityNodeError.notRunning }
+        administrationInFlight += 1
+    }
+
+    private func endAdministration() {
+        administrationInFlight -= 1
+        guard administrationInFlight == 0 else { return }
+        let waiters = administrationDrainWaiters
+        administrationDrainWaiters.removeAll()
+        for waiter in waiters { waiter.resume() }
     }
 
     public func isRunning() -> Bool { server != nil }
@@ -337,18 +405,26 @@ public actor EmbeddedAuthorityNode {
     }
 
     public func renameNetwork(to displayName: String) async throws {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let trust else { throw EmbeddedAuthorityNodeError.notRunning }
+#if DEBUG
+        await beforeRenameForTesting?()
+#endif
+        try Task.checkCancellation()
         try await trust.renameNetwork(to: displayName)
         await server?.setProfileDisplayName(displayName)
     }
 
     public func removeMember(nodeID: NodeID, reason: String) async throws {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let trust else { throw EmbeddedAuthorityNodeError.notRunning }
         try await trust.removeAndRevoke(nodeID: nodeID, reason: reason)
     }
 
     public func createInvitation(validity: TimeInterval = 10 * 60) throws -> NetworkInvitation {
-        guard server != nil else { throw EmbeddedAuthorityNodeError.notRunning }
+        guard administrationOpen, server != nil else { throw EmbeddedAuthorityNodeError.notRunning }
         let manifest = try NetworkBootstrap.loadManifest(from: bundleURL)
         guard let controlPlaneURL = runtimeEndpoint.current() else {
             throw EmbeddedAuthorityNodeError.missingControlPlaneURL
@@ -368,6 +444,8 @@ public actor EmbeddedAuthorityNode {
     }
 
     public func createEnrollmentInvitation() async throws -> EnrollmentInvitation {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator else { throw EmbeddedAuthorityNodeError.notRunning }
         guard let controlPlaneURL = runtimeEndpoint.current() else {
             throw EmbeddedAuthorityNodeError.notRunning
@@ -383,26 +461,36 @@ public actor EmbeddedAuthorityNode {
     }
 
     public func pendingEnrollmentRequests() async throws -> [EnrollmentRequest] {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator else { throw EmbeddedAuthorityNodeError.notRunning }
         return await enrollmentCoordinator.pendingRequests()
     }
 
     public func enrollmentAuditRecords() async throws -> [EnrollmentAuditRecord] {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator else { throw EmbeddedAuthorityNodeError.notRunning }
         return await enrollmentCoordinator.auditRecords()
     }
 
     public func signedEnrollmentAuditExport() async throws -> Data {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator else { throw EmbeddedAuthorityNodeError.notRunning }
         return try await enrollmentCoordinator.signedAuditExport()
     }
 
     public func verifyEnrollmentAuditExport(_ data: Data) async throws -> EnrollmentAuditVerificationReport {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator else { throw EmbeddedAuthorityNodeError.notRunning }
         return try await enrollmentCoordinator.verifyAuditExport(data)
     }
 
     public func approveEnrollment(requestID: UUID) async throws -> EnrollmentApproval {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator, let localAuthorizationGrants else {
             throw EmbeddedAuthorityNodeError.notRunning
         }
@@ -414,6 +502,8 @@ public actor EmbeddedAuthorityNode {
     }
 
     public func rejectEnrollment(requestID: UUID) async throws -> EnrollmentRejection {
+        try beginAdministration()
+        defer { endAdministration() }
         guard let enrollmentCoordinator, let localAuthorizationGrants else {
             throw EmbeddedAuthorityNodeError.notRunning
         }

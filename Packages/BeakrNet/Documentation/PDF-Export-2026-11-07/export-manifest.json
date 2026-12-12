@@ -1,0 +1,32 @@
+[
+  {
+    "source": "Independent-Authority-Hosting-Specification-2026-11-03.md",
+    "source_sha256": "cdce93acf914da5edb101742b537da5239d77e91ab42ae79884906c6f1cfcc0b",
+    "pdf": "Independent-Authority-Hosting-Specification-2026-11-03.pdf",
+    "pdf_sha256": "cf321326847295162a475e5126314d25aacf0dccfd2e0315c7cb2ee5d52bc112"
+  },
+  {
+    "source": "R1-Message-Submission-Control-Point.md",
+    "source_sha256": "c0f32fe379d3f7411dc21f976e22ea4f4e8a39e7802459d1695ca05b30ee6a27",
+    "pdf": "R1-Message-Submission-Control-Point.pdf",
+    "pdf_sha256": "1450c94fc221cf1402f9d8b9e53374b4842eaaa30a8e324f2e2d08dd7ed24a4e"
+  },
+  {
+    "source": "R1-Adverse-Conditions-Acceptance.md",
+    "source_sha256": "25fc9f7d24b81d38dfab25f602a68ff714444bc907712d427a2ce67843ffb8bb",
+    "pdf": "R1-Adverse-Conditions-Acceptance.pdf",
+    "pdf_sha256": "42ca191e12cfba16feb64c1652731d3ea5dbdac05a7991ac61ee4178e4c31339"
+  },
+  {
+    "source": "A-Series-Observations-and-Follow-Up-2026-10-28.md",
+    "source_sha256": "a7f0dc02ee1549da873eaa27c6a001101cb0aac572063cc716e78b40b25be12c",
+    "pdf": "A-Series-Observations-and-Follow-Up-2026-10-28.pdf",
+    "pdf_sha256": "e5f05a32f36e41ee0f5c00df33f982a9a8a117f8b8b3dbb03ba5db705658c693"
+  },
+  {
+    "source": "R1-Signoff-Audit-2026-11-01.md",
+    "source_sha256": "a514c05a6999d4f1efef092f24ab861a8d80609c37bd53051200154bed25fcc2",
+    "pdf": "R1-Signoff-Audit-2026-11-01.pdf",
+    "pdf_sha256": "be09bb272aea9cb0cdc730c64acb7b6d3571c6ad2c6185dda5733c8c366abc8f"
+  }
+]

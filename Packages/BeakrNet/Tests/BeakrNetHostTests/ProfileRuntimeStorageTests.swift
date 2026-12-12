@@ -158,6 +158,43 @@ struct ProfileRuntimeStorageTests {
         #expect(blueRuntime.paths.rootURL != redRuntime.paths.rootURL)
     }
 
+    @Test("Registered runtime startup checks identity and leaves the active profile unchanged")
+    func registeredRuntimeSelection() async throws {
+        let directory = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let registry = try PersistentNetworkProfileRegistry.open(
+            fileURL: directory.appendingPathComponent("profiles.json"),
+            profilesRootURL: directory.appendingPathComponent("profiles", isDirectory: true)
+        )
+        let red = try profile(name: "Red")
+        let blue = try profile(name: "Blue")
+        try await registry.add(red, activate: true)
+        try await registry.add(blue)
+        let manager = ActiveProfileRuntimeManager(registry: registry, policy: policy())
+        let unknown = NetworkProfileID()
+        await #expect(throws: NetworkProfileRegistryError.unknownProfile(unknown)) {
+            try await manager.startRegistered(profileID: unknown, expectedNetworkID: blue.networkID,
+                                              expectedLocalNodeID: blue.localNodeID, now: now)
+        }
+        await #expect(throws: ProfileRuntimeStorageError.profileMismatch) {
+            try await manager.startRegistered(profileID: blue.id, expectedNetworkID: NetworkID(),
+                                              expectedLocalNodeID: blue.localNodeID, now: now)
+        }
+        await #expect(throws: ProfileRuntimeStorageError.profileMismatch) {
+            try await manager.startRegistered(profileID: blue.id, expectedNetworkID: blue.networkID,
+                                              expectedLocalNodeID: NodeID(), now: now)
+        }
+        let runtime = try await manager.startRegistered(profileID: blue.id, expectedNetworkID: blue.networkID,
+                                                        expectedLocalNodeID: blue.localNodeID, now: now)
+        #expect(runtime.profile.id == blue.id)
+        #expect(await registry.activeProfile()?.id == red.id)
+        await #expect(throws: ActiveProfileRuntimeError.runtimeAlreadyActive(blue.id)) {
+            try await manager.start(now: now)
+        }
+        try await manager.stop(now: now)
+        #expect(await registry.activeProfile()?.id == red.id)
+    }
+
     @Test("Profile diagnostics persist canonically and remain bounded")
     func persistentDiagnostics() async throws {
         let directory = temporaryDirectory()

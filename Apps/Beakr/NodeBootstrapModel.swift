@@ -66,6 +66,28 @@ nonisolated struct DevelopmentAuthorityConfiguration: Equatable, Sendable {
 
 }
 
+nonisolated enum ProfileConfigurationValidationError: Error, Equatable {
+    case networkMismatch
+    case nodeMismatch
+}
+
+/// Validates the profile and credential relationship; it does not establish membership or key provenance.
+nonisolated enum ProfileConfigurationValidator {
+    static func validate(profile: NetworkProfile, configuration: DevelopmentAuthorityConfiguration,
+                         now: Date = Date()) throws {
+        guard profile.networkID == configuration.networkID else {
+            throw ProfileConfigurationValidationError.networkMismatch
+        }
+        guard profile.localNodeID == configuration.credential.claims.nodeID else {
+            throw ProfileConfigurationValidationError.nodeMismatch
+        }
+        try CredentialVerifier.verify(
+            configuration.credential, trustedAuthorityPublicKey: configuration.authorityPublicKey,
+            networkID: profile.networkID, environment: configuration.credential.claims.environment, now: now
+        )
+    }
+}
+
 protocol NodeIdentityLoading: Sendable {
     func loadNodeID(profileID: NetworkProfileID) throws -> NodeID?
     func loadOrCreateNodeID(profileID: NetworkProfileID) throws -> NodeID
@@ -156,6 +178,9 @@ nonisolated struct ApplicationProfileRuntime: Sendable {
     let mailboxMetadataURL: URL?
     let paths: ProfileRuntimePaths
     let dataState: PersistentDataState
+    let lanOwnership: ProfileLANOwnership?
+    let channelStoreAttachment: ApplicationChannelStoreAttachment?
+    let cancellationUncertainty: HostCancellationUncertainty
 
     init(
         profile: NetworkProfile,
@@ -163,7 +188,10 @@ nonisolated struct ApplicationProfileRuntime: Sendable {
         messageStoreID: StoreID? = nil,
         mailboxMetadataURL: URL? = nil,
         paths: ProfileRuntimePaths,
-        dataState: PersistentDataState
+        dataState: PersistentDataState,
+        lanOwnership: ProfileLANOwnership? = nil,
+        channelStoreAttachment: ApplicationChannelStoreAttachment? = nil,
+        cancellationUncertainty: HostCancellationUncertainty? = nil
     ) {
         self.profile = profile
         self.contextID = contextID
@@ -171,6 +199,9 @@ nonisolated struct ApplicationProfileRuntime: Sendable {
         self.mailboxMetadataURL = mailboxMetadataURL
         self.paths = paths
         self.dataState = dataState
+        self.lanOwnership = lanOwnership
+        self.channelStoreAttachment = channelStoreAttachment
+        self.cancellationUncertainty = cancellationUncertainty ?? HostCancellationUncertainty(dataState: dataState)
     }
 }
 
@@ -247,11 +278,13 @@ nonisolated protocol ApplicationLANRuntimeManaging: Sendable {
     func forgetRememberedDevice(_ id: UUID) async -> Bool
     func stop() async
     func stop(reason: PeerLifecycleReason) async
+    func clearStoppedChannelProvision() async throws
 }
 
 extension ApplicationLANRuntimeManaging {
     func sharedStatusRuntime(profileID: UUID) async -> SharedStatusRuntime? { nil }
     func stop(reason: PeerLifecycleReason) async { await stop() }
+    func clearStoppedChannelProvision() async throws {}
     func memberSummaries() async -> [NetworkMemberSummary] { [] }
     func refreshMemberSummaries() async -> [NetworkMemberSummary] { await memberSummaries() }
     func networkDisplayName() async -> String? { nil }
@@ -382,7 +415,8 @@ struct ApplicationJoiningMembershipInstaller: JoiningMembershipInstalling {
             networkID: profile.networkID,
             environment: approval.credential.claims.environment,
             trustedAuthorityPublicKey: authorityPublicKey,
-            revokedCredentialIDs: revoked
+            revokedCredentialIDs: revoked,
+            allowExpiredRecords: true
         )
         guard approval.membership.claims.records.contains(where: {
             $0.credential == approval.credential
@@ -563,6 +597,8 @@ nonisolated struct NoopApplicationLifecycleMigrator: ApplicationLifecycleMigrati
 nonisolated struct ApplicationEnrollmentRouter: ApplicationEnrollmentRouting {
     let profileRuntimeManager: any ApplicationProfileRuntimeManaging
     let configurationStore: any DevelopmentAuthorityConfigurationStoring
+    var identityRestorerOverride: (any EnrollmentIdentityRestoring)? = nil
+    var runtimeInspectorOverride: (any EnrollmentRuntimeInspecting)? = nil
 
     func hasLifecycleRecord(runtime: ApplicationProfileRuntime) async throws -> Bool {
         let store = try PersistentEnrollmentLifecycleStore.open(
@@ -587,7 +623,7 @@ nonisolated struct ApplicationEnrollmentRouter: ApplicationEnrollmentRouting {
             baseService: "net.beakr.app",
             profileID: runtime.profile.id
         )
-        let inspector = AppleEnrollmentRuntimeInspector(
+        let inspector: any EnrollmentRuntimeInspecting = runtimeInspectorOverride ?? AppleEnrollmentRuntimeInspector(
             namespace: namespace,
             revokedCredentialIDs: {
                 guard let record = await store.load(),
@@ -623,7 +659,8 @@ nonisolated struct ApplicationEnrollmentRouter: ApplicationEnrollmentRouting {
                         networkID: network.networkID,
                         environment: network.environment,
                         trustedAuthorityPublicKey: network.authorityPublicKey,
-                        revokedCredentialIDs: revoked
+                        revokedCredentialIDs: revoked,
+                        allowExpiredRecords: true
                     )
                     let nowMilliseconds = Int64(
                         (Date().timeIntervalSince1970 * 1_000).rounded(.down)
@@ -643,7 +680,7 @@ nonisolated struct ApplicationEnrollmentRouter: ApplicationEnrollmentRouting {
         )
         let restoration = EnrollmentColdStartRestorationCoordinator(
             lifecycleStore: store,
-            identityRestorer: AppleEnrollmentIdentityRestorer(namespace: namespace),
+            identityRestorer: identityRestorerOverride ?? AppleEnrollmentIdentityRestorer(namespace: namespace),
             runtimeInspector: inspector,
             resumer: ApplicationEnrollmentColdStartResumer(
                 lifecycleStore: store,
@@ -883,31 +920,240 @@ nonisolated struct MemberApplicationEnrollmentRouter: ApplicationEnrollmentRouti
     func route(runtime: ApplicationProfileRuntime) async throws -> EnrollmentApplicationRoute { .member }
 }
 
+/// Lazily owns one opt-in peer writer while the profile's Context lease is held.
+/// Channel authorization remains the responsibility of the caller.
+actor ApplicationChannelStoreAttachment {
+    enum Failure: Error, Equatable { case retired, wrongScope, alreadyAttached, notAttached, recoveryInProgress, provisioningInProgress }
+    private let context: ContextRecord
+    private let profile: NetworkProfile
+    private let url: URL
+    private let lanOwnership: ProfileLANOwnership
+    private let afterGrantRenewal: (@Sendable () async -> Void)?
+    private var writer: LogicalChannelStoreWriter?
+    private var writerReady = false
+    private var retired = false
+    private var recovering = false
+    private var provisioning = false
+    private var grantedState: LogicalDataChannelState?
+    private var currentProvisionID: UUID?
+    private var provisionDrainResult: (@Sendable (LogicalChannelStoreWriter.DrainResult) async -> Void)?
+
+    init(context: ContextRecord, profile: NetworkProfile, url: URL, lanOwnership: ProfileLANOwnership,
+         afterGrantRenewal: (@Sendable () async -> Void)? = nil) {
+        self.context = context; self.profile = profile; self.url = url; self.lanOwnership = lanOwnership
+        self.afterGrantRenewal = afterGrantRenewal
+    }
+
+    func attach(state: LogicalDataChannelState) async throws -> LogicalChannelStoreWriter {
+        let networkID = await state.networkID
+        let localNodeID = await state.localNodeID
+        guard !retired else { throw Failure.retired }
+        guard !recovering else { throw Failure.recoveryInProgress }
+        guard networkID == profile.networkID, localNodeID == profile.localNodeID else { throw Failure.wrongScope }
+        guard writer == nil else { throw Failure.alreadyAttached }
+        let store = try ContextChannelStore.open(fileURL: url, context: context, profileID: profile.id, networkID: profile.networkID)
+        let result = LogicalChannelStoreWriter(state: state, store: store)
+        writer = result
+        writerReady = true
+        return result
+    }
+
+    /// Explicitly grants one peer for this runtime lifetime. Membership and
+    /// authentication remain independent prerequisites for route admission.
+    func provision(peer: NodeID, drainResult: @escaping @Sendable (LogicalChannelStoreWriter.DrainResult) async -> Void) async throws -> LogicalChannelRouteProvision {
+        guard !retired else { throw Failure.retired }
+        guard !recovering else { throw Failure.recoveryInProgress }
+        guard !provisioning else { throw Failure.provisioningInProgress }
+        guard peer != profile.localNodeID else { throw Failure.wrongScope }
+        provisioning = true
+        defer { provisioning = false }
+        let state = LogicalDataChannelState(networkID: profile.networkID, localNodeID: profile.localNodeID, peerNodeID: peer)
+        let attached = try await attach(state: state)
+        guard !retired else { throw Failure.retired }
+        grantedState = state
+        provisionDrainResult = drainResult
+        await state.setGranted(true)
+        guard !retired, writerReady, writer === attached else {
+            await state.setGranted(false)
+            throw Failure.retired
+        }
+        return routeProvision(for: attached)
+    }
+
+    /// Recovery requires the LAN to be stopped. The temporary LAN lease also
+    /// prevents a new route or profile retirement from racing store replacement.
+    func recover() async throws -> LogicalChannelStoreWriter {
+        guard !retired else { throw Failure.retired }
+        guard !recovering else { throw Failure.recoveryInProgress }
+        guard !provisioning else { throw Failure.provisioningInProgress }
+        guard let previous = writer else { throw Failure.notAttached }
+        recovering = true
+        defer { recovering = false }
+        let lease = try await lanOwnership.acquireLAN()
+        do {
+            guard !retired else { throw Failure.retired }
+            writerReady = false
+            await previous.retire()
+            guard !retired else { throw Failure.retired }
+            let store = try ContextChannelStore.open(fileURL: url, context: context, profileID: profile.id, networkID: profile.networkID)
+            let replacement = LogicalChannelStoreWriter(state: previous.state, store: store)
+            writer = replacement
+            writerReady = true
+            await lanOwnership.releaseLAN(lease)
+            guard !retired else { throw Failure.retired }
+            return replacement
+        } catch {
+            await lanOwnership.releaseLAN(lease)
+            throw error
+        }
+    }
+
+    /// Returns a new route provision with the original reporting callback after
+    /// the old writer has been retired and its Context store reopened.
+    func recoverProvision() async throws -> LogicalChannelRouteProvision {
+        guard !retired else { throw Failure.retired }
+        guard provisionDrainResult != nil else { throw Failure.notAttached }
+        let replacement = try await recover()
+        guard !retired else { throw Failure.retired }
+        guard !recovering, writerReady, writer === replacement else { throw Failure.recoveryInProgress }
+        return routeProvision(for: replacement)
+    }
+
+    private func routeProvision(for candidate: LogicalChannelStoreWriter) -> LogicalChannelRouteProvision {
+        let provision = LogicalChannelRouteProvision(writer: candidate, drainResult: { [weak self] result in
+            await self?.report(result, from: candidate)
+        })
+        currentProvisionID = provision.id
+        return provision
+    }
+
+    /// A callback already admitted here may finish after retirement; callbacks
+    /// arriving from an old writer after replacement are not admitted.
+    private func report(_ result: LogicalChannelStoreWriter.DrainResult, from candidate: LogicalChannelStoreWriter) async {
+        guard !retired, !recovering, writerReady, writer === candidate, let provisionDrainResult else { return }
+        await provisionDrainResult(result)
+    }
+
+    /// Withdrawal is local and does not confirm that the peer closed its copy.
+    func withdraw(peer: NodeID) async throws {
+        _ = try await withdraw(peer: peer, ifProvisionID: nil)
+    }
+
+    /// Checks and reserves withdrawal on the attachment actor before any
+    /// suspension, so a direct renewal cannot be withdrawn by stale cleanup.
+    func withdraw(peer: NodeID, ifProvisionID expectedID: UUID?) async throws -> Bool {
+        guard !retired else { throw Failure.retired }
+        guard !recovering else { throw Failure.recoveryInProgress }
+        guard !provisioning else { throw Failure.provisioningInProgress }
+        if let expectedID, currentProvisionID != expectedID { return false }
+        guard let state = grantedState else { throw Failure.notAttached }
+        provisioning = true
+        defer { provisioning = false }
+        let scopedPeer = await state.peerNodeID
+        guard !retired else { throw Failure.retired }
+        guard scopedPeer == peer else { throw Failure.wrongScope }
+        await state.setGranted(false)
+        currentProvisionID = nil
+        return true
+    }
+
+    /// Renews the existing peer grant without reopening channels closed by withdrawal.
+    /// Repeating renewal while granted leaves currently open channels unchanged.
+    func renewGrant(peer: NodeID) async throws {
+        _ = try await renewProvision(peer: peer)
+    }
+
+    /// Returns the existing writer and callback after explicit peer renewal.
+    /// Retained committed data remains with that writer's process-local state.
+    func renewProvision(peer: NodeID) async throws -> LogicalChannelRouteProvision {
+        guard !retired else { throw Failure.retired }
+        guard !recovering else { throw Failure.recoveryInProgress }
+        guard !provisioning else { throw Failure.provisioningInProgress }
+        guard let state = grantedState, let currentWriter = writer, writerReady else { throw Failure.notAttached }
+        provisioning = true
+        defer { provisioning = false }
+        let scopedPeer = await state.peerNodeID
+        guard !retired else { throw Failure.retired }
+        guard scopedPeer == peer else { throw Failure.wrongScope }
+        await state.setGranted(true)
+        if let afterGrantRenewal { await afterGrantRenewal() }
+        guard !retired, writerReady, writer === currentWriter else {
+            await state.setGranted(false)
+            throw Failure.retired
+        }
+        return routeProvision(for: currentWriter)
+    }
+
+    func retire() async {
+        retired = true
+        currentProvisionID = nil
+        provisionDrainResult = nil
+        if let grantedState { await grantedState.setGranted(false) }
+        if let writer { await writer.retire() }
+    }
+
+    func belongs(to candidate: NetworkProfile) -> Bool {
+        !retired && profile.id == candidate.id && profile.networkID == candidate.networkID
+            && profile.localNodeID == candidate.localNodeID
+    }
+
+    func owns(_ candidate: LogicalChannelStoreWriter) -> Bool {
+        !retired && !recovering && writerReady && writer === candidate
+    }
+
+    func owns(_ provision: LogicalChannelRouteProvision) -> Bool {
+        owns(provision.writer) && (grantedState == nil || currentProvisionID == provision.id)
+    }
+
+    func owns(_ provision: LogicalChannelRouteProvision, peer: NodeID) async -> Bool {
+        guard let state = grantedState, owns(provision) else { return false }
+        let scopedPeer = await state.peerNodeID
+        return scopedPeer == peer && owns(provision)
+    }
+}
+
 actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
     private var manager: ActiveProfileRuntimeManager?
-    private var contextRegistry: PersistentContextRegistry?
+    private var transitionInProgress = false
+    private var runtimeLease: RuntimeOwnershipCoordinator.Lease?
+    private var lanOwnership: ProfileLANOwnership?
+    private var channelStoreAttachment: ApplicationChannelStoreAttachment?
+    private var pendingLANRetirement: ProfileLANOwnership.Retirement?
     private let applicationRootOverride: URL?
+    private let afterRuntimeOpened: @Sendable (PersistentDataState) async throws -> Void
+    private let beforeProfileStop: @Sendable () async -> Void
+    private let beforeStoppedDiagnostic: (@Sendable () async -> Void)?
+    private let afterProfileRetiredForRemoval: @Sendable () async throws -> Void
+    private let afterRemovalRegistryWrite: @Sendable () async throws -> Void
 
-    init(applicationRoot: URL? = nil) {
+    init(applicationRoot: URL? = nil,
+         afterRuntimeOpened: @escaping @Sendable (PersistentDataState) async throws -> Void = { _ in },
+         beforeProfileStop: @escaping @Sendable () async -> Void = {},
+         beforeStoppedDiagnostic: (@Sendable () async -> Void)? = nil,
+         afterProfileRetiredForRemoval: @escaping @Sendable () async throws -> Void = {},
+         afterRemovalRegistryWrite: @escaping @Sendable () async throws -> Void = {}) {
         applicationRootOverride = applicationRoot
+        self.afterRuntimeOpened = afterRuntimeOpened
+        self.beforeProfileStop = beforeProfileStop
+        self.beforeStoppedDiagnostic = beforeStoppedDiagnostic
+        self.afterProfileRetiredForRemoval = afterProfileRetiredForRemoval
+        self.afterRemovalRegistryWrite = afterRemovalRegistryWrite
     }
 
     func activeProfile() async throws -> NetworkProfile? {
-        try await openRegistry().activeProfile()
+        try await withFreshProfileRegistry { await $0.activeProfile() }
     }
 
     func profiles() async throws -> [NetworkProfile] {
-        try await openRegistry().profiles()
+        try await withFreshProfileRegistry { await $0.profiles() }
     }
 
     func contexts() async throws -> [ContextRecord] {
-        let registry = try openContextRegistry(applicationRoot: applicationRoot())
-        return await registry.contexts()
+        try await withFreshContextRegistry { await $0.contexts() }
     }
 
     func context(networkID: NetworkID) async throws -> ContextRecord? {
-        let registry = try openContextRegistry(applicationRoot: applicationRoot())
-        return await registry.context(networkID: networkID)
+        try await withFreshContextRegistry { await $0.context(networkID: networkID) }
     }
 
     func incomingMessages(contextID: ContextID) async throws -> [IncomingMessage] {
@@ -954,7 +1200,7 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
     }
 
     func deleteContext(_ contextID: ContextID) async throws {
-        let registry = try openContextRegistry(applicationRoot: applicationRoot())
+        try await withFreshContextRegistry { registry in
         guard let context = await registry.context(id: contextID) else {
             throw ContextRegistryError.unknownContext(contextID)
         }
@@ -983,37 +1229,56 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
         if hasStoredData {
             try fileManager.removeItem(at: stagedRoot)
         }
+        }
     }
 
     func activate(_ profileID: NetworkProfileID) async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         guard manager == nil else {
             throw ActiveProfileRuntimeError.runtimeAlreadyActive(profileID)
         }
-        try await openRegistry().activate(profileID)
+        try await withFreshProfileRegistry { try await $0.activate(profileID) }
     }
 
     func add(_ profile: NetworkProfile) async throws {
         // Register an inactive network without touching the running profile.
-        try await openRegistry().add(profile, activate: false)
+        try await withFreshProfileRegistry { try await $0.add(profile, activate: false) }
     }
 
     func addAndActivate(_ profile: NetworkProfile) async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         guard manager == nil else {
             throw ActiveProfileRuntimeError.runtimeAlreadyActive(profile.id)
         }
-        try await openRegistry().add(profile, activate: true)
+        try await withFreshProfileRegistry { try await $0.add(profile, activate: true) }
     }
 
     func rename(_ profileID: NetworkProfileID, to displayName: String) async throws {
-        try await openRegistry().rename(profileID, to: displayName)
+        try await withFreshProfileRegistry { try await $0.rename(profileID, to: displayName) }
     }
 
     func runtimePaths(for profile: NetworkProfile) async throws -> ProfileRuntimePaths {
-        let root = try await openRegistry().storageRoot(for: profile.id)
+        let root = try await withFreshProfileRegistry { try await $0.storageRoot(for: profile.id) }
         return ProfileRuntimePaths(rootURL: root)
     }
 
     func start(profile proposedProfile: NetworkProfile) async throws -> ApplicationProfileRuntime {
+        try await start(profile: proposedProfile, requireActiveSelection: true)
+    }
+
+    /// Opens an existing registered profile without changing the active selection.
+    func startRegistered(profile proposedProfile: NetworkProfile) async throws -> ApplicationProfileRuntime {
+        try await start(profile: proposedProfile, requireActiveSelection: false)
+    }
+
+    private func start(profile proposedProfile: NetworkProfile, requireActiveSelection: Bool) async throws -> ApplicationProfileRuntime {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         if let manager, let profile = await manager.activeProfile() {
             guard profile.id == proposedProfile.id,
                   profile.networkID == proposedProfile.networkID,
@@ -1023,9 +1288,19 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
             throw ActiveProfileRuntimeError.runtimeAlreadyActive(profile.id)
         }
 
+        return try await withBootstrap { root, bootstrap in
         let registry = try openRegistry()
         let profile: NetworkProfile
-        if let active = await registry.activeProfile() {
+        if !requireActiveSelection {
+            guard let registered = await registry.profile(id: proposedProfile.id) else {
+                throw NetworkProfileRegistryError.unknownProfile(proposedProfile.id)
+            }
+            guard registered.networkID == proposedProfile.networkID,
+                  registered.localNodeID == proposedProfile.localNodeID else {
+                throw NodeBootstrapError.profileIdentityMismatch
+            }
+            profile = registered
+        } else if let active = await registry.activeProfile() {
             guard active.id == proposedProfile.id,
                   active.networkID == proposedProfile.networkID,
                   active.localNodeID == proposedProfile.localNodeID else {
@@ -1037,10 +1312,15 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
             try await registry.add(profile, activate: true)
         }
 
-        let applicationRoot = try applicationRoot()
+        let applicationRoot = root
         let contextRegistry = try openContextRegistry(applicationRoot: applicationRoot)
         let context = try await contextRegistry.resolve(for: profile)
+        let coordinator = RuntimeOwnershipCoordinator.shared
+        let lease = try await coordinator.acquire(applicationRoot: root, contextID: context.id,
+                                                  profileID: profile.id, bootstrap: bootstrap)
+        do {
         let messageStoreURL = await contextRegistry.messageStoreURL(for: context)
+        let channelStoreURL = await contextRegistry.channelRecordsURL(for: context)
         let mailboxMetadataURL = await contextRegistry.mailboxMetadataURL(for: context)
         let profileRoot = try await registry.storageRoot(for: profile.id)
         let legacyDataStateURL = ProfileRuntimePaths(rootURL: profileRoot).dataStateURL
@@ -1058,26 +1338,51 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
                 reservedControlMessagesTotal: 128,
                 messageTimeToLive: 24 * 60 * 60
             )),
-            dataStateURL: messageStoreURL
+            dataStateURL: messageStoreURL,
+            beforeStoppedDiagnostic: beforeStoppedDiagnostic
         )
-        let runtime = try await runtimeManager.start()
+        let runtime: ProfileRuntimeRepositories
+        if requireActiveSelection {
+            runtime = try await runtimeManager.start()
+        } else {
+            runtime = try await runtimeManager.startRegistered(
+                profileID: profile.id, expectedNetworkID: profile.networkID, expectedLocalNodeID: profile.localNodeID)
+        }
         if migratedLegacyData {
             try? FileManager.default.removeItem(at: legacyDataStateURL)
         }
-        try await runtime.diagnosticJournal.record(.init(
-            timestamp: Date(),
-            subsystem: .lifecycle,
-            reason: .started
-        ))
+        do {
+            try await afterRuntimeOpened(runtime.dataState)
+            try await runtime.diagnosticJournal.record(.init(
+                timestamp: Date(),
+                subsystem: .lifecycle,
+                reason: .started
+            ))
+        } catch {
+            await runtime.dataState.retire()
+            throw error
+        }
         manager = runtimeManager
+        runtimeLease = lease
+        let lanOwnership = ProfileLANOwnership()
+        self.lanOwnership = lanOwnership
+        let channelStoreAttachment = ApplicationChannelStoreAttachment(context: context, profile: profile, url: channelStoreURL, lanOwnership: lanOwnership)
+        self.channelStoreAttachment = channelStoreAttachment
         return ApplicationProfileRuntime(
             profile: profile,
             contextID: context.id,
             messageStoreID: context.messageStoreID,
             mailboxMetadataURL: mailboxMetadataURL,
             paths: runtime.paths,
-            dataState: runtime.dataState
+            dataState: runtime.dataState,
+            lanOwnership: lanOwnership,
+            channelStoreAttachment: channelStoreAttachment
         )
+        } catch {
+            await coordinator.release(lease)
+            throw error
+        }
+        }
     }
 
     private func openRegistry() throws -> PersistentNetworkProfileRegistry {
@@ -1100,31 +1405,108 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
     }
 
     private func openContextRegistry(applicationRoot: URL) throws -> PersistentContextRegistry {
-        if let contextRegistry { return contextRegistry }
-        let registry = try PersistentContextRegistry.open(
+        try PersistentContextRegistry.open(
             fileURL: applicationRoot.appendingPathComponent("contexts.json"),
             contextsRootURL: applicationRoot.appendingPathComponent("Contexts", isDirectory: true)
         )
-        contextRegistry = registry
-        return registry
+    }
+
+    private func withBootstrap<Value: Sendable>(
+        _ operation: (URL, RuntimeOwnershipCoordinator.BootstrapLease) async throws -> Value
+    ) async throws -> Value {
+        let root = try applicationRoot()
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let coordinator = RuntimeOwnershipCoordinator.shared
+        let lease = try await coordinator.acquireBootstrap(applicationRoot: root)
+        do {
+            try Task.checkCancellation()
+            let value = try await operation(root, lease)
+            await coordinator.releaseBootstrap(lease)
+            return value
+        } catch {
+            await coordinator.releaseBootstrap(lease)
+            throw error
+        }
+    }
+
+    /// Context reads use a fresh snapshot while holding the process-local bootstrap reservation.
+    private func withFreshContextRegistry<Value: Sendable>(
+        _ operation: @Sendable (PersistentContextRegistry) async throws -> Value
+    ) async throws -> Value {
+        try await withBootstrap { root, _ in
+            try await operation(openContextRegistry(applicationRoot: root))
+        }
+    }
+
+    private func withFreshProfileRegistry<Value: Sendable>(
+        _ operation: @Sendable (PersistentNetworkProfileRegistry) async throws -> Value
+    ) async throws -> Value {
+        try await withBootstrap { _, _ in
+            try await operation(openRegistry())
+        }
     }
 
     func stop() async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         guard let manager else { throw ActiveProfileRuntimeError.runtimeNotActive }
+        let retirement = try await beginLANRetirement()
+        await beforeProfileStop()
+        await channelStoreAttachment?.retire()
         try await manager.stop()
+        channelStoreAttachment = nil
         self.manager = nil
+        try await finishLANRetirement(retirement)
+        if let lease = runtimeLease {
+            runtimeLease = nil
+            await RuntimeOwnershipCoordinator.shared.release(lease)
+        }
+    }
+
+    private func beginLANRetirement() async throws -> ProfileLANOwnership.Retirement? {
+        guard let lanOwnership else { return nil }
+        if let pendingLANRetirement { return pendingLANRetirement }
+        let retirement = try await lanOwnership.beginRetirement()
+        pendingLANRetirement = retirement
+        return retirement
+    }
+
+    private func finishLANRetirement(_ retirement: ProfileLANOwnership.Retirement?) async throws {
+        if let retirement, let lanOwnership { try await lanOwnership.finishRetirement(retirement) }
+        pendingLANRetirement = nil
+        lanOwnership = nil
     }
 
     func delete(profile: NetworkProfile) async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
+        try await withBootstrap { root, bootstrap in
         let registry = try openRegistry()
         let storageRoot = try await registry.storageRoot(for: profile.id)
-        let contexts = try openContextRegistry(applicationRoot: applicationRoot())
+        let contexts = try openContextRegistry(applicationRoot: root)
         let context = await contexts.context(profileID: profile.id)
+        let ownRuntime = if let manager { await manager.activeProfile()?.id == profile.id } else { false }
+        let retirement = ownRuntime ? try await beginLANRetirement() : nil
+        let temporaryLease: RuntimeOwnershipCoordinator.Lease?
+        if !ownRuntime, let context {
+            temporaryLease = try await RuntimeOwnershipCoordinator.shared.acquire(
+                applicationRoot: root, contextID: context.id, profileID: profile.id, bootstrap: bootstrap)
+        } else {
+            temporaryLease = nil
+        }
+        do {
         if let manager, await manager.activeProfile()?.id == profile.id {
+            await channelStoreAttachment?.retire()
             try await manager.stop()
+            channelStoreAttachment = nil
             self.manager = nil
+            try await finishLANRetirement(retirement)
+            try await afterProfileRetiredForRemoval()
         }
         try await registry.removeActive(profile.id)
+        try await afterRemovalRegistryWrite()
         let profileRoot = storageRoot.deletingLastPathComponent()
         if FileManager.default.fileExists(atPath: profileRoot.path) {
             try FileManager.default.removeItem(at: profileRoot)
@@ -1136,6 +1518,20 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
                 try FileManager.default.removeItem(at: contextRoot)
             }
         }
+        } catch {
+            if let temporaryLease { await RuntimeOwnershipCoordinator.shared.release(temporaryLease) }
+            if ownRuntime, manager == nil, let lease = runtimeLease {
+                runtimeLease = nil
+                await RuntimeOwnershipCoordinator.shared.release(lease)
+            }
+            throw error
+        }
+        if let temporaryLease { await RuntimeOwnershipCoordinator.shared.release(temporaryLease) }
+        if ownRuntime, let lease = runtimeLease {
+            runtimeLease = nil
+            await RuntimeOwnershipCoordinator.shared.release(lease)
+        }
+        }
     }
 
     func forget(profile: NetworkProfile) async throws {
@@ -1143,18 +1539,52 @@ actor ApplicationProfileRuntimeManager: ApplicationProfileRuntimeManaging {
     }
 
     func forget(profile: NetworkProfile, reason: ContextArchiveReason?) async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
+        try await withBootstrap { root, bootstrap in
         let registry = try openRegistry()
         let storageRoot = try await registry.storageRoot(for: profile.id)
+        let contexts = try openContextRegistry(applicationRoot: root)
+        let context = await contexts.context(profileID: profile.id)
+        let ownRuntime = if let manager { await manager.activeProfile()?.id == profile.id } else { false }
+        let retirement = ownRuntime ? try await beginLANRetirement() : nil
+        let temporaryLease: RuntimeOwnershipCoordinator.Lease?
+        if !ownRuntime, let context {
+            temporaryLease = try await RuntimeOwnershipCoordinator.shared.acquire(
+                applicationRoot: root, contextID: context.id, profileID: profile.id, bootstrap: bootstrap)
+        } else {
+            temporaryLease = nil
+        }
+        do {
         if let manager, await manager.activeProfile()?.id == profile.id {
+            await channelStoreAttachment?.retire()
             try await manager.stop()
+            channelStoreAttachment = nil
             self.manager = nil
+            try await finishLANRetirement(retirement)
+            try await afterProfileRetiredForRemoval()
         }
         try await registry.removeActive(profile.id)
-        let contexts = try openContextRegistry(applicationRoot: applicationRoot())
+        try await afterRemovalRegistryWrite()
         try await contexts.detach(profile.id, reason: reason)
         let profileRoot = storageRoot.deletingLastPathComponent()
         if FileManager.default.fileExists(atPath: profileRoot.path) {
             try FileManager.default.removeItem(at: profileRoot)
+        }
+        } catch {
+            if let temporaryLease { await RuntimeOwnershipCoordinator.shared.release(temporaryLease) }
+            if ownRuntime, manager == nil, let lease = runtimeLease {
+                runtimeLease = nil
+                await RuntimeOwnershipCoordinator.shared.release(lease)
+            }
+            throw error
+        }
+        if let temporaryLease { await RuntimeOwnershipCoordinator.shared.release(temporaryLease) }
+        if ownRuntime, let lease = runtimeLease {
+            runtimeLease = nil
+            await RuntimeOwnershipCoordinator.shared.release(lease)
+        }
         }
     }
 
@@ -1229,7 +1659,7 @@ enum NetworkCredentialStatus: String, Equatable, Sendable {
         case .waitingForAuthority: "Waiting for Network Authority"
         case .authorityStopped: "Network Authority Stopped"
         case .authorityFailed: "Authority Couldn’t Start"
-        case .expired: "Device Access Expired"
+        case .expired: "Network Credential Needs Attention"
         case .revoked: "Access Removed"
         case .invalid: "Network Credentials Need Attention"
         }
@@ -1576,6 +2006,30 @@ enum BootstrapStartReason: String {
     case profileSwitch
 }
 
+enum LocalChannelGrantStatus: Equatable {
+    case unavailable
+    case none
+    case changing(UUID)
+    case granted(UUID)
+    case withdrawn(UUID)
+    case needsAttention(UUID)
+}
+
+enum LocalChannelReconciliationStatus: Equatable {
+    case idle, working, noRoute, nothingSuspended, submitted, needsAttention
+}
+
+enum LocalChannelActionStatus: Equatable {
+    case idle, working, openSubmitted, closeSubmitted, dataSubmitted, noRoute, invalidData, failed
+}
+
+struct LocalSavedChannelItem: Identifiable, Equatable {
+    struct ID: Hashable { let channel: UUID; let message: UUID }
+    let id: ID
+    let body: Data
+    let receivedAt: Date
+}
+
 @MainActor
 @Observable
 final class NodeBootstrapModel {
@@ -1748,7 +2202,7 @@ final class NodeBootstrapModel {
         switch error {
         case LANHandshakeError.expiredCredential, CredentialVerificationError.expired:
             credentialStatus = .expired
-            statusMessage = "This device’s network access has expired. Contact the network authority to renew access."
+            statusMessage = "A network credential has expired. Check the credential details and network authority status."
         case LANHandshakeError.revokedCredential, CredentialVerificationError.revoked, ApplicationLANRuntimeError.localMembershipRemoved:
             credentialStatus = .revoked
             statusMessage = "The network authority removed this device’s access. New authority approval is required."
@@ -2010,6 +2464,453 @@ final class NodeBootstrapModel {
         }
     }
 
+    @ObservationIgnored let selectedProfileActivationAdmission = SelectedProfileActivationAdmission()
+    @ObservationIgnored lazy var selectedProfileActivationTasks = SelectedProfileActivationTaskCoordinator(
+        admission: selectedProfileActivationAdmission
+    )
+    // Fixture gate for the boundary between local startup and model publication.
+    @ObservationIgnored var afterChannelActivationStartup: (@Sendable () async -> Void)?
+    @ObservationIgnored var afterChannelReconciliationResult: (@Sendable () async -> Void)?
+    @ObservationIgnored var afterChannelActionResult: (@Sendable () async -> Void)?
+    @ObservationIgnored var afterChannelSavedItemsRead: (@Sendable () async -> Void)?
+    @ObservationIgnored var afterChannelSavedItemsRefresh: (@MainActor () -> Void)?
+
+    private var channelGrantStatusValue: LocalChannelGrantStatus = .none
+    private var channelGrantOwnership: ProfileLANOwnership?
+    @ObservationIgnored private var channelGrantProvision: LogicalChannelRouteProvision?
+    private var channelGrantStoreFailure = false
+    private var channelGrantSavedCount = 0
+    private var channelReconciliationValue: LocalChannelReconciliationStatus = .idle
+    private var channelActionValue: LocalChannelActionStatus = .idle
+    private var channelStatusesValue: [UUID: LogicalDataChannelState.ChannelStatus] = [:]
+    private var channelSavedRecordsValue: [LocalSavedChannelItem] = []
+    private var channelSavedRecordsFailed = false
+
+    var localSavedChannelItems: [LocalSavedChannelItem] {
+        guard case .granted = localChannelGrantStatus else { return [] }
+        return channelSavedRecordsValue
+    }
+
+    var localSavedChannelItemsFailed: Bool {
+        guard case .granted = localChannelGrantStatus else { return false }
+        return channelSavedRecordsFailed
+    }
+
+    var localChannelActionStatus: LocalChannelActionStatus {
+        guard case .granted = localChannelGrantStatus else { return .idle }
+        return channelActionValue
+    }
+
+    var localChannelStatuses: [UUID: LogicalDataChannelState.ChannelStatus] {
+        guard case .granted = localChannelGrantStatus else { return [:] }
+        return channelStatusesValue
+    }
+
+    var localChannelReconciliationStatus: LocalChannelReconciliationStatus {
+        guard case .granted = localChannelGrantStatus else { return .idle }
+        return channelReconciliationValue
+    }
+
+    var channelGrantStoreNeedsAttention: Bool {
+        channelGrantOwnership === activeRuntime?.lanOwnership && channelGrantOwnership != nil && channelGrantStoreFailure
+    }
+
+    var channelGrantSavedItems: Int {
+        guard channelGrantOwnership === activeRuntime?.lanOwnership, channelGrantOwnership != nil else { return 0 }
+        return channelGrantSavedCount
+    }
+
+    var localChannelGrantStatus: LocalChannelGrantStatus {
+        guard state == .ready, applicationActivity == .active,
+              let ownership = activeRuntime?.lanOwnership else { return .unavailable }
+        guard channelGrantOwnership === ownership else { return .none }
+        return channelGrantStatusValue
+    }
+
+    /// Explicit user authorization is separate from network membership.
+    func grantLocalChannels(to peerID: UUID) async {
+        guard networkMembers.contains(where: { $0.id == peerID }),
+              let ownership = activeRuntime?.lanOwnership else { return }
+        let grant: SelectedProfileChannelActivation.Grant
+        switch localChannelGrantStatus {
+        case .none:
+            channelGrantOwnership = ownership
+            channelGrantProvision = nil
+            channelGrantStoreFailure = false
+            channelGrantSavedCount = 0
+            channelReconciliationValue = .idle
+            channelActionValue = .idle
+            channelStatusesValue = [:]
+            channelSavedRecordsValue = []
+            channelSavedRecordsFailed = false
+            grant = .initial { [weak self, weak ownership] result in
+                await MainActor.run {
+                    guard let self, let ownership,
+                          self.channelGrantOwnership === ownership,
+                          self.activeRuntime?.lanOwnership === ownership else { return }
+                    switch result {
+                    case .saved(let count): self.channelGrantSavedCount += count
+                    case .failed: self.channelGrantStoreFailure = true
+                    case .busy, .retired: break
+                    }
+                }
+            }
+        case .withdrawn(let previous) where previous == peerID:
+            channelReconciliationValue = .idle
+            channelActionValue = .idle
+            channelStatusesValue = [:]
+            channelSavedRecordsValue = []
+            channelSavedRecordsFailed = false
+            grant = .renew
+        default:
+            return
+        }
+        channelGrantStatusValue = .changing(peerID)
+        do {
+            let provision = try await activateSelectedProfileChannel(peer: NodeID(rawValue: peerID), grant: grant)
+            guard activeRuntime?.lanOwnership === ownership else { return }
+            channelGrantProvision = provision
+            channelGrantStatusValue = .granted(peerID)
+        } catch {
+            guard activeRuntime?.lanOwnership === ownership else { return }
+            channelGrantStatusValue = .needsAttention(peerID)
+        }
+    }
+
+    func withdrawLocalChannels(from peerID: UUID) async {
+        guard localChannelGrantStatus == .granted(peerID),
+              channelReconciliationValue != .working,
+              channelActionValue != .working,
+              let ownership = activeRuntime?.lanOwnership,
+              let provision = channelGrantProvision else { return }
+        channelGrantStatusValue = .changing(peerID)
+        do {
+            let outcome = try await withdrawSelectedProfileChannel(peer: NodeID(rawValue: peerID), provision: provision)
+            guard activeRuntime?.lanOwnership === ownership else { return }
+            channelGrantStatusValue = outcome == .withdrawn ? .withdrawn(peerID) : .needsAttention(peerID)
+        } catch {
+            guard activeRuntime?.lanOwnership === ownership else { return }
+            channelGrantStatusValue = .needsAttention(peerID)
+        }
+    }
+
+    /// Submitting reconciliation is not a remote acknowledgement. Lifecycle
+    /// admission prevents this operation from outliving profile retirement.
+    func reconcileLocalChannels(with peerID: UUID) async {
+        guard localChannelGrantStatus == .granted(peerID), channelReconciliationValue != .working,
+              channelActionValue != .working,
+              let manager = lanRuntimeManager as? ApplicationLANRuntimeManager,
+              let profile = selectedProfile, let ownership = activeRuntime?.lanOwnership,
+              let provision = channelGrantProvision, applicationActivity == .active,
+              !terminationInProgress else { return }
+        let generation = runtimeGeneration
+        let request = selectedProfileActivationAdmission.makeRequest()
+        channelReconciliationValue = .working
+        do {
+            try await selectedProfileActivationTasks.run(request: request) {
+                guard !Task.isCancelled, self.selectedProfile == profile,
+                      self.activeRuntime?.lanOwnership === ownership,
+                      self.runtimeGeneration == generation,
+                      self.localChannelGrantStatus == .granted(peerID),
+                      self.channelGrantProvision?.id == provision.id,
+                      self.applicationActivity == .active, !self.terminationInProgress else { return }
+                let outcome = await manager.reconcileSuspendedChannels(for: NodeID(rawValue: peerID))
+                if let afterChannelReconciliationResult = self.afterChannelReconciliationResult {
+                    await afterChannelReconciliationResult()
+                }
+                guard !Task.isCancelled, self.selectedProfile == profile,
+                      self.activeRuntime?.lanOwnership === ownership,
+                      self.runtimeGeneration == generation,
+                      self.localChannelGrantStatus == .granted(peerID),
+                      self.channelGrantProvision?.id == provision.id else { return }
+                switch outcome {
+                case .routeUnavailable: self.channelReconciliationValue = .noRoute
+                case .attempted(let results, ownerCurrent: true):
+                    if results.isEmpty { self.channelReconciliationValue = .nothingSuspended }
+                    else if results.values.allSatisfy({ $0 == .submitted }) { self.channelReconciliationValue = .submitted }
+                    else { self.channelReconciliationValue = .needsAttention }
+                default: self.channelReconciliationValue = .needsAttention
+                }
+            }
+        } catch {
+            // A cancelled or closed lifecycle admission does not confirm recovery.
+        }
+        if activeRuntime?.lanOwnership === ownership, channelGrantProvision?.id == provision.id,
+           channelReconciliationValue == .working { channelReconciliationValue = .needsAttention }
+    }
+
+    enum LocalChannelAction {
+        case open
+        case close(UUID)
+        case send(UUID, String)
+    }
+
+    func refreshLocalChannelStatuses(for peerID: UUID) async {
+        guard localChannelGrantStatus == .granted(peerID), let ownership = activeRuntime?.lanOwnership,
+              let provision = channelGrantProvision, let manager = lanRuntimeManager as? ApplicationLANRuntimeManager else { return }
+        let generation = runtimeGeneration
+        let statuses = await manager.logicalChannelStatuses(for: NodeID(rawValue: peerID))
+        guard !Task.isCancelled, localChannelGrantStatus == .granted(peerID),
+              activeRuntime?.lanOwnership === ownership, channelGrantProvision?.id == provision.id,
+              runtimeGeneration == generation else { return }
+        channelStatusesValue = statuses ?? [:]
+    }
+
+    func refreshLocalSavedChannelItems(for peerID: UUID) async {
+        guard localChannelGrantStatus == .granted(peerID), let ownership = activeRuntime?.lanOwnership,
+              let provision = channelGrantProvision else { return }
+        let generation = runtimeGeneration
+        defer { afterChannelSavedItemsRefresh?() }
+        do {
+            let records = try await provision.writer.savedRecords()
+            if let afterChannelSavedItemsRead { await afterChannelSavedItemsRead() }
+            guard !Task.isCancelled, localChannelGrantStatus == .granted(peerID),
+                  activeRuntime?.lanOwnership === ownership, channelGrantProvision?.id == provision.id,
+                  runtimeGeneration == generation else { return }
+            channelSavedRecordsValue = records.map {
+                LocalSavedChannelItem(id: .init(channel: $0.channelID, message: $0.messageID),
+                                      body: $0.body, receivedAt: $0.receivedAt)
+            }.sorted { $0.receivedAt > $1.receivedAt }
+            channelSavedRecordsFailed = false
+        } catch {
+            guard !Task.isCancelled, localChannelGrantStatus == .granted(peerID),
+                  activeRuntime?.lanOwnership === ownership, channelGrantProvision?.id == provision.id,
+                  runtimeGeneration == generation else { return }
+            channelSavedRecordsValue = []
+            channelSavedRecordsFailed = true
+        }
+    }
+
+    func performLocalChannelAction(_ action: LocalChannelAction, peerID: UUID) async {
+        guard localChannelGrantStatus == .granted(peerID), channelActionValue != .working,
+              channelReconciliationValue != .working,
+              let manager = lanRuntimeManager as? ApplicationLANRuntimeManager,
+              let profile = selectedProfile, let ownership = activeRuntime?.lanOwnership,
+              let provision = channelGrantProvision, applicationActivity == .active,
+              !terminationInProgress else { return }
+        if case .send(_, let text) = action,
+           (text.isEmpty || text.utf8.count > LogicalDataChannelCodec.maximumBodyBytes) {
+            channelActionValue = .invalidData
+            return
+        }
+        let generation = runtimeGeneration
+        let request = selectedProfileActivationAdmission.makeRequest()
+        channelActionValue = .working
+        do {
+            try await selectedProfileActivationTasks.run(request: request) {
+                guard !Task.isCancelled, self.selectedProfile == profile,
+                      self.activeRuntime?.lanOwnership === ownership, self.runtimeGeneration == generation,
+                      self.localChannelGrantStatus == .granted(peerID), self.channelGrantProvision?.id == provision.id,
+                      self.applicationActivity == .active, !self.terminationInProgress else { return }
+                guard let route = await manager.logicalChannelRoute(for: NodeID(rawValue: peerID)) else {
+                    if !Task.isCancelled, self.selectedProfile == profile,
+                       self.activeRuntime?.lanOwnership === ownership, self.runtimeGeneration == generation,
+                       self.localChannelGrantStatus == .granted(peerID), self.channelGrantProvision?.id == provision.id {
+                        self.channelActionValue = .noRoute
+                    }
+                    return
+                }
+                guard !Task.isCancelled, self.selectedProfile == profile,
+                      self.activeRuntime?.lanOwnership === ownership, self.runtimeGeneration == generation,
+                      self.localChannelGrantStatus == .granted(peerID), self.channelGrantProvision?.id == provision.id else { return }
+                let result: LocalChannelActionStatus
+                do {
+                    switch action {
+                    case .open: _ = try await route.openLogicalDataChannel(); result = .openSubmitted
+                    case .close(let channel): try await route.closeLogicalDataChannel(channel); result = .closeSubmitted
+                    case .send(let channel, let text): try await route.sendLogicalData(Data(text.utf8), channel: channel); result = .dataSubmitted
+                    }
+                } catch { result = .failed }
+                if let afterChannelActionResult = self.afterChannelActionResult { await afterChannelActionResult() }
+                guard !Task.isCancelled, self.selectedProfile == profile,
+                      self.activeRuntime?.lanOwnership === ownership, self.runtimeGeneration == generation,
+                      self.localChannelGrantStatus == .granted(peerID), self.channelGrantProvision?.id == provision.id else { return }
+                self.channelActionValue = result
+                await self.refreshLocalChannelStatuses(for: peerID)
+            }
+        } catch {}
+        if activeRuntime?.lanOwnership === ownership, channelGrantProvision?.id == provision.id,
+           channelActionValue == .working { channelActionValue = .failed }
+    }
+
+    enum ChannelActivationFailure: Error {
+        case selectedProfileUnavailable
+        case managerUnavailable
+        case missingResult
+    }
+
+    /// Withdraws a caller-identified local grant under selected-profile
+    /// admission. The result does not acknowledge peer-side closure.
+    func withdrawSelectedProfileChannel(
+        peer: NodeID, provision: LogicalChannelRouteProvision
+    ) async throws -> ChannelProvisionWithdrawalOutcome {
+        guard let manager = lanRuntimeManager as? ApplicationLANRuntimeManager else {
+            throw ChannelActivationFailure.managerUnavailable
+        }
+        guard let profile = selectedProfile, let runtime = activeRuntime,
+              let attachment = runtime.channelStoreAttachment,
+              runtime.profile == profile, runtime.lanOwnership != nil, state == .ready,
+              applicationActivity == .active, !terminationInProgress else {
+            throw ChannelActivationFailure.selectedProfileUnavailable
+        }
+        let request = selectedProfileActivationAdmission.makeRequest()
+        var result: Result<ChannelProvisionWithdrawalOutcome, any Error>?
+        try await selectedProfileActivationTasks.run(request: request) {
+            guard self.selectedProfile == profile,
+                  self.activeRuntime?.lanOwnership === runtime.lanOwnership,
+                  self.state == .ready, self.applicationActivity == .active,
+                  !self.terminationInProgress, !Task.isCancelled else {
+                result = .failure(ChannelActivationFailure.selectedProfileUnavailable)
+                return
+            }
+            do {
+                let outcome = try await manager.stopAndWithdrawLogicalChannelProvision(
+                    provision, peer: peer, attachment: attachment)
+                if outcome != .stale {
+                    self.channelWithdrawalStoppedLAN(conflict: outcome == .replacedDuringStop)
+                }
+                result = .success(outcome)
+            } catch {
+                if error is ChannelProvisionWithdrawalFailure {
+                    self.channelWithdrawalStoppedLAN(conflict: true)
+                }
+                result = .failure(error)
+            }
+        }
+        guard let result else { throw ChannelActivationFailure.missingResult }
+        return try result.get()
+    }
+
+    private func channelWithdrawalStoppedLAN(conflict: Bool) {
+        runtimeGeneration += 1
+        stopObservingAuthenticatedPeers()
+        stopObservingLocalNetwork()
+        activeLifecycleTrace?.close(.stopped)
+        activeLifecycleTrace = nil
+        sharedStatusRevision = UUID()
+        onlineMemberIDs = []
+        activeNetworkConnectivity = conflict ? .failed : .inactive
+        statusMessage = conflict
+            ? "Channel withdrawal needs attention. Reconnect after resolving the grant."
+            : "Channel access was withdrawn locally. Reconnect to resume messaging."
+    }
+
+    /// Clears a caller-identified stopped manager configuration after a
+    /// withdrawal conflict. This does not withdraw or renew the attachment.
+    func clearSelectedProfileChannelConfiguration(
+        provision: LogicalChannelRouteProvision
+    ) async throws -> Bool {
+        guard let manager = lanRuntimeManager as? ApplicationLANRuntimeManager else {
+            throw ChannelActivationFailure.managerUnavailable
+        }
+        guard let profile = selectedProfile, let runtime = activeRuntime,
+              runtime.profile == profile, runtime.lanOwnership != nil,
+              state == .ready, applicationActivity == .active, !terminationInProgress else {
+            throw ChannelActivationFailure.selectedProfileUnavailable
+        }
+        let request = selectedProfileActivationAdmission.makeRequest()
+        var result: Result<Bool, any Error>?
+        try await selectedProfileActivationTasks.run(request: request) {
+            guard self.selectedProfile == profile,
+                  self.activeRuntime?.lanOwnership === runtime.lanOwnership,
+                  self.state == .ready, self.applicationActivity == .active,
+                  !self.terminationInProgress else {
+                result = .failure(ChannelActivationFailure.selectedProfileUnavailable)
+                return
+            }
+            do {
+                try Task.checkCancellation()
+                result = .success(try await manager.clearLogicalChannelProvision(ifProvisionID: provision.id))
+            } catch {
+                result = .failure(error)
+            }
+        }
+        guard let result else { throw ChannelActivationFailure.missingResult }
+        return try result.get()
+    }
+
+    /// Internal explicit-grant entry point. A caller must obtain authorization
+    /// for this peer independently of network membership before invoking it.
+    func activateSelectedProfileChannel(
+        peer: NodeID,
+        grant: SelectedProfileChannelActivation.Grant
+    ) async throws -> LogicalChannelRouteProvision {
+        guard let manager = lanRuntimeManager as? ApplicationLANRuntimeManager else {
+            throw ChannelActivationFailure.managerUnavailable
+        }
+        guard let profile = selectedProfile, let runtime = activeRuntime,
+              let configuration = activeConfiguration, runtime.profile == profile,
+              runtime.lanOwnership != nil, state == .ready,
+              applicationActivity == .active, !terminationInProgress else {
+            throw ChannelActivationFailure.selectedProfileUnavailable
+        }
+        let request = selectedProfileActivationAdmission.makeRequest()
+        var result: Result<LogicalChannelRouteProvision, any Error>?
+        try await selectedProfileActivationTasks.run(request: request) {
+            guard self.selectedProfile == profile, self.activeConfiguration == configuration,
+                  self.activeRuntime?.lanOwnership === runtime.lanOwnership,
+                  self.state == .ready, self.applicationActivity == .active,
+                  !self.terminationInProgress, !Task.isCancelled else {
+                result = .failure(ChannelActivationFailure.selectedProfileUnavailable)
+                return
+            }
+            self.runtimeGeneration += 1
+            let generation = self.runtimeGeneration
+            self.stopObservingAuthenticatedPeers()
+            self.stopObservingLocalNetwork()
+            self.activeLifecycleTrace?.close(.stopped)
+            self.activeLifecycleTrace = nil
+            self.sharedStatusRevision = UUID()
+            self.onlineMemberIDs = []
+            self.activeNetworkConnectivity = .reconnecting
+            let operation = SelectedProfileChannelActivation(
+                manager: manager, runtime: runtime, configuration: configuration,
+                displayName: self.deviceDisplayName, peer: peer,
+                isCurrent: {
+                    self.selectedProfile == profile && self.activeConfiguration == configuration
+                        && self.activeRuntime?.lanOwnership === runtime.lanOwnership
+                        && self.runtimeGeneration == generation && self.applicationActivity == .active
+                        && !self.terminationInProgress
+                }
+            )
+            var started: LogicalChannelRouteProvision?
+            do {
+                let provision = try await operation.activate(grant: grant)
+                started = provision
+                if let afterChannelActivationStartup = self.afterChannelActivationStartup {
+                    await afterChannelActivationStartup()
+                }
+                try Task.checkCancellation()
+                guard operation.isCurrent() else { throw SelectedProfileChannelActivation.Failure.selectionChanged }
+                let available = await manager.localNetworkAvailable()
+                try Task.checkCancellation()
+                guard operation.isCurrent() else { throw SelectedProfileChannelActivation.Failure.selectionChanged }
+                self.hasUsableLocalNetwork = available
+                await self.beginObservingLocalNetwork(generation: generation)
+                await self.beginObservingAuthenticatedPeers(generation: generation)
+                try Task.checkCancellation()
+                guard operation.isCurrent() else { throw SelectedProfileChannelActivation.Failure.selectionChanged }
+                self.sharedStatusRevision = UUID()
+                result = .success(provision)
+            } catch {
+                let failure: any Error
+                if let started {
+                    self.stopObservingAuthenticatedPeers()
+                    self.stopObservingLocalNetwork()
+                    failure = await operation.abandon(started, cause: error)
+                } else {
+                    failure = error
+                }
+                if self.runtimeGeneration == generation, self.applicationActivity == .active {
+                    self.activeNetworkConnectivity = .failed
+                    self.statusMessage = "Channel activation failed. Reconnect to retry."
+                }
+                result = .failure(failure)
+            }
+        }
+        guard let result else { throw ChannelActivationFailure.missingResult }
+        return try result.get()
+    }
     private var activeConfiguration: DevelopmentAuthorityConfiguration?
     private var activeRuntime: ApplicationProfileRuntime?
     private var selectedProfile: NetworkProfile?
@@ -2018,7 +2919,7 @@ final class NodeBootstrapModel {
     private var reconnectAttemptID: UUID?
     private var peerObservationTask: Task<Void, Never>?
     private var peerDiscoveryTask: Task<Void, Never>?
-    private var localNetworkObservationTask: Task<Void, Never>?
+    private(set) var localNetworkObservationTask: Task<Void, Never>?
     private var localNetworkPermissionTask: Task<Void, Never>?
     private(set) var isLocalNetworkPermissionDenied = false
     private var enrollmentPollingTask: Task<Void, Never>?
@@ -2031,6 +2932,11 @@ final class NodeBootstrapModel {
     private var hasStarted = false
     private var applicationStartupInProgress = false
     private var applicationActivity: ApplicationActivity = .launching
+    private var activityChangeToken = UUID()
+    private var backgroundCleanupPending = false
+    private var terminationInProgress = false
+    private var terminationCompleted = false
+    private var backgroundCompletions: [UUID: Task<Void, Never>] = [:]
 
     // Operational diagnostics only: no message payloads, invitations, or credentials.
     private func traceConnectivity(_ event: String, level: BeakrDiagnosticLevel = .debug) {
@@ -2208,7 +3114,8 @@ final class NodeBootstrapModel {
          lifecycleMigrator: any ApplicationLifecycleMigrating = NoopApplicationLifecycleMigrator(),
          enrollmentRouter: any ApplicationEnrollmentRouting = MemberApplicationEnrollmentRouter(),
          networkStartTimeout: Duration = .seconds(8),
-         friendlyNameDefaults: UserDefaults = .standard) {
+         friendlyNameDefaults: UserDefaults = .standard,
+         statusPermissions: SharedStatusPermissionCoordinator? = nil) {
         self.identityLoader = identityLoader
         self.configurationStore = configurationStore
         self.trustBootstrapper = trustBootstrapper
@@ -2222,10 +3129,13 @@ final class NodeBootstrapModel {
             .appendingPathComponent("hosting.json")
         self.networkStartTimeout = networkStartTimeout
         self.friendlyNameDefaults = friendlyNameDefaults
+        self.statusPermissions = statusPermissions
         deviceFriendlyName = friendlyNameDefaults.string(forKey: "net.beakr.app.deviceFriendlyName") ?? ""
     }
 
     func start(reason: BootstrapStartReason = .applicationLaunch) async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         switch reason {
         case .applicationLaunch:
             traceConnectivity("application-start alreadyStarted=\(hasStarted)")
@@ -2292,6 +3202,12 @@ final class NodeBootstrapModel {
             traceConnectivity("startup-configuration-load-begin")
             if var configuration = try configurationStore.load(profile: profile) {
                 traceConnectivity("startup-configuration-load-end found=true")
+                // A renewal can have a durable request or staged approval while the
+                // previous configuration still exists. Recover it before validating
+                // that potentially expired configuration.
+                if try await resumePendingReleaseEnrollment(profile: profile) {
+                    return
+                }
                 if localAuthority != nil {
                     configuration = try await networkCreator.configurationForOwnedNetwork(profile: profile)
                         ?? configuration
@@ -2361,6 +3277,8 @@ final class NodeBootstrapModel {
     private(set) var lastCreatedNetworkID: NetworkProfileID?
 
     func createNetwork() async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard !isCreatingNetwork else { return }
         isCreatingNetwork = true
         lastCreatedNetworkID = nil
@@ -2721,6 +3639,8 @@ final class NodeBootstrapModel {
     }
 
     func renameOwnedNetwork(_ id: NetworkProfileID, to displayName: String) async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard let profile = try? await profileRuntimeManager.profiles().first(where: { $0.id == id }),
               (try? await networkCreator.owns(profile: profile)) == true else {
             statusMessage = "Only the device that created this network can rename it."
@@ -2758,7 +3678,10 @@ final class NodeBootstrapModel {
                         messageStoreID: activeRuntime.messageStoreID,
                         mailboxMetadataURL: activeRuntime.mailboxMetadataURL,
                         paths: activeRuntime.paths,
-                        dataState: activeRuntime.dataState
+                        dataState: activeRuntime.dataState,
+                        lanOwnership: activeRuntime.lanOwnership,
+                        channelStoreAttachment: activeRuntime.channelStoreAttachment,
+                        cancellationUncertainty: activeRuntime.cancellationUncertainty
                     )
                 }
             }
@@ -2772,6 +3695,8 @@ final class NodeBootstrapModel {
 
     @discardableResult
     func resetOwnedNetworkAuthority(_ id: NetworkProfileID) async -> Bool {
+        guard let mutation = await beginSelectedProfileMutation() else { return false }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard !authorityHostingBusy else { return false }
         authorityHostingBusy = true
         defer { authorityHostingBusy = false }
@@ -2834,6 +3759,8 @@ final class NodeBootstrapModel {
     /// Renames only this device's profile label. Network identity, credentials,
     /// authority state, and the label shown by other devices are unchanged.
     func renameLocalNetwork(_ id: NetworkProfileID, to displayName: String) async -> Bool {
+        guard let mutation = await beginSelectedProfileMutation() else { return false }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         let normalizedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedName.isEmpty else {
             statusMessage = "Enter a network name."
@@ -2875,7 +3802,10 @@ final class NodeBootstrapModel {
                         messageStoreID: activeRuntime.messageStoreID,
                         mailboxMetadataURL: activeRuntime.mailboxMetadataURL,
                         paths: activeRuntime.paths,
-                        dataState: activeRuntime.dataState
+                        dataState: activeRuntime.dataState,
+                        lanOwnership: activeRuntime.lanOwnership,
+                        channelStoreAttachment: activeRuntime.channelStoreAttachment,
+                        cancellationUncertainty: activeRuntime.cancellationUncertainty
                     )
                 }
             }
@@ -2889,6 +3819,11 @@ final class NodeBootstrapModel {
     }
 
     func deleteOwnedNetwork(_ id: NetworkProfileID) async {
+        guard let mutation = try? await selectedProfileActivationTasks.beginMutation() else {
+            statusMessage = "The network cannot be deleted while channel activation is finishing. Try again."
+            return
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard !authorityHostingBusy else { return }
         authorityHostingBusy = true
         defer { authorityHostingBusy = false }
@@ -2902,6 +3837,7 @@ final class NodeBootstrapModel {
         do {
             if deletingActiveProfile {
                 await lanRuntimeManager.stop()
+                try await lanRuntimeManager.clearStoppedChannelProvision()
                 localAuthority = nil
                 activeConfiguration = nil
                 activeRuntime = nil
@@ -2937,6 +3873,11 @@ final class NodeBootstrapModel {
         dataDisposition: ForgottenNetworkDataDisposition = .keepLocalData,
         archiveReason: ContextArchiveReason? = nil
     ) async {
+        guard let mutation = try? await selectedProfileActivationTasks.beginMutation() else {
+            statusMessage = "The network cannot be forgotten while channel activation is finishing. Try again."
+            return
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard let profile = try? await profileRuntimeManager.profiles().first(where: { $0.id == id }) else {
             statusMessage = "That network is no longer available on this device."
             return
@@ -2954,6 +3895,7 @@ final class NodeBootstrapModel {
             try? await enrollmentRouter.prepareToLeave(profile: profile)
             if leavingActiveProfile {
                 await lanRuntimeManager.stop()
+                try await lanRuntimeManager.clearStoppedChannelProvision()
                 activeConfiguration = nil
                 activeRuntime = nil
             }
@@ -2991,6 +3933,7 @@ final class NodeBootstrapModel {
     }
 
     func deleteArchivedContext(_ id: ContextID) async {
+        guard !terminationInProgress else { return }
         guard archivedContexts.contains(where: { $0.id == id }) else {
             statusMessage = "Only a preserved Context without an attached network can be deleted."
             return
@@ -3005,6 +3948,11 @@ final class NodeBootstrapModel {
     }
 
     func switchNetwork(to id: NetworkProfileID) async {
+        guard let mutation = try? await selectedProfileActivationTasks.beginMutation() else {
+            statusMessage = "The network cannot be switched while channel activation is finishing. Try again."
+            return
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard !authorityHostingBusy else { return }
         guard (try? await profileRuntimeManager.profiles().contains(where: { $0.id == id })) == true else {
             statusMessage = "That network is no longer available on this device."
@@ -3021,6 +3969,13 @@ final class NodeBootstrapModel {
         state = .starting
         statusMessage = "Switching networks."
         await lanRuntimeManager.stop(reason: .profileSwitch)
+        do {
+            try await lanRuntimeManager.clearStoppedChannelProvision()
+        } catch {
+            state = .failed
+            statusMessage = "The previous network could not be safely disconnected. Try again."
+            return
+        }
         localAuthority = nil
         do {
             do {
@@ -3075,6 +4030,10 @@ final class NodeBootstrapModel {
         using review: InvitationReview,
         profileID: NetworkProfileID
     ) async -> NetworkJoinAlert {
+        guard let mutation = await beginSelectedProfileMutation() else {
+            return NetworkJoinAlert(succeeded: false, title: "Repair Needs Attention", message: statusMessage)
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         let repairAttemptID = UUID()
         traceInvitationUI(
             "repair-begin attempt=\(repairAttemptID) invitation=\(review.id) targetProfile=\(profileID.rawValue.uuidString)"
@@ -3208,6 +4167,8 @@ final class NodeBootstrapModel {
     }
 
     func joinNetwork() async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         if let data = joinInvitationJSON.data(using: .utf8),
            let invitation = try? EnrollmentWireCodec.decode(EnrollmentInvitation.self, from: data) {
             await joinReleaseNetwork(invitation)
@@ -3374,6 +4335,8 @@ final class NodeBootstrapModel {
     }
 
     private func joinReleaseNetwork(_ invitation: EnrollmentInvitation) async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         networkJoinAlert = nil
         state = .joiningNetwork
         statusMessage = "Submitting this device for administrator approval."
@@ -3628,6 +4591,8 @@ final class NodeBootstrapModel {
         client: EnrollmentRequestHTTPClient,
         preserveExistingProfile: Bool = false
     ) async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         switch status {
         case .approved(let approval):
             hasPendingJoiningRequest = false
@@ -3656,7 +4621,7 @@ final class NodeBootstrapModel {
                 statusMessage = "Approved membership could not be installed: \(Self.describe(error))."
                 networkJoinAlert = NetworkJoinAlert(
                     succeeded: false,
-                    title: "Approval Installed — Setup Incomplete",
+                    title: "Unable to Complete Approval",
                     message: Self.describe(error),
                     invitationAccepted: true
                 )
@@ -3743,6 +4708,8 @@ final class NodeBootstrapModel {
     }
 
     func cancelPendingNetworkJoin() async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard hasPendingJoiningRequest, let profile = selectedProfile else { return }
         enrollmentPollingTask?.cancel()
         enrollmentPollingTask = nil
@@ -3815,6 +4782,8 @@ final class NodeBootstrapModel {
     }
 
     private func removeIncompleteJoiningProfile(_ profile: NetworkProfile) async throws {
+        let mutation = try await selectedProfileActivationTasks.beginMutation()
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         stopObservingAuthenticatedPeers()
         stopObservingLocalNetwork()
         await lanRuntimeManager.stop()
@@ -3841,6 +4810,8 @@ final class NodeBootstrapModel {
     }
 
     private func activateApprovedReleaseEnrollment(profile: NetworkProfile) async throws {
+        let mutation = try await selectedProfileActivationTasks.beginMutation()
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard let configuration = try configurationStore.load(profile: profile) else {
             throw ApplicationEnrollmentInstallationError.bindingMismatch
         }
@@ -3907,6 +4878,8 @@ final class NodeBootstrapModel {
         profile: NetworkProfile,
         replacingWith invitation: EnrollmentInvitation? = nil
     ) async throws -> Bool {
+        let mutation = try await selectedProfileActivationTasks.beginMutation()
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         let paths = try await profileRuntimeManager.runtimePaths(for: profile)
         let lifecycleStore = try PersistentEnrollmentLifecycleStore.open(
             fileURL: paths.rootURL.appendingPathComponent("enrollment/lifecycle.json")
@@ -3965,13 +4938,18 @@ final class NodeBootstrapModel {
         if let invitation {
             enrollmentPollingTask?.cancel()
             enrollmentPollingTask = nil
-            if try await coordinator.prepareReplacementInvitation(
-                invitation,
-                identity: identity,
-                cancelRequest: { cancellation in try await client.cancel(cancellation) }
-            ) {
-                hasPendingJoiningRequest = false
-                return false
+            do {
+                if try await coordinator.prepareReplacementInvitation(
+                    invitation,
+                    identity: identity,
+                    cancelRequest: { cancellation in try await client.cancel(cancellation) }
+                ) {
+                    hasPendingJoiningRequest = false
+                    return false
+                }
+            } catch let error as EnrollmentRequestHTTPError where error.statusCode == 409 {
+                // The authority may already have approved the saved request.
+                // Resume it and verify its signed response before changing local state.
             }
         }
         activeRuntime = try await profileRuntimeManager.start(profile: profile)
@@ -3980,7 +4958,8 @@ final class NodeBootstrapModel {
             profile: profile,
             identity: identity,
             coordinator: coordinator,
-            client: client
+            client: client,
+            preserveExistingProfile: try configurationStore.load(profile: profile) != nil
         )
         return true
     }
@@ -4010,6 +4989,8 @@ final class NodeBootstrapModel {
     }
 
     func saveDevelopmentConfiguration() async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         do {
             let configuration = try configuration()
             let profileID = selectedProfile?.id ?? NetworkProfileID()
@@ -4067,6 +5048,8 @@ final class NodeBootstrapModel {
     }
 
     private func performCredentialRecovery() async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard credentialOperationID == nil, applicationActivity != .background, !Task.isCancelled else { return }
         guard var activeConfiguration else {
             state = .needsConfiguration
@@ -4312,14 +5295,44 @@ final class NodeBootstrapModel {
             traceConnectivity("application-inactive previous=background background-preserved")
             return
         }
+        activityChangeToken = UUID()
         applicationActivity = .inactive
         traceConnectivity("application-inactive previous=\(previousActivity.rawValue)")
     }
 
-    func applicationWillTerminate() async {
+    @discardableResult
+    func applicationWillTerminate() async -> Bool {
+        guard !terminationInProgress else { return terminationCompleted }
+        selectedProfileActivationAdmission.invalidateRequests()
         cancelCredentialRecovery()
+        activityChangeToken = UUID()
         applicationActivity = .background
+        if selectedProfileActivationTasks.cancelActivationIfReentrant() {
+            traceConnectivity("termination-activation-drain-reentrant", level: .failure)
+            return false
+        }
+        guard !selectedProfileActivationTasks.isExecutingRuntimeTransition else {
+            traceConnectivity("termination-transition-drain-reentrant", level: .failure)
+            return false
+        }
+        terminationInProgress = true
+        defer { if !terminationCompleted { terminationInProgress = false } }
+        let pendingBackground = Array(backgroundCompletions.values)
+        for completion in pendingBackground { await completion.value }
+        guard let mutation = try? await selectedProfileActivationTasks.beginMutation() else {
+            traceConnectivity("termination-activation-drain-reentrant", level: .failure)
+            return false
+        }
+        // Keep admission closed after successful shutdown until this model is
+        // discarded. A failed shutdown releases the lease for a later retry.
+        defer {
+            if !terminationCompleted { try? selectedProfileActivationTasks.endMutation(mutation) }
+        }
         await credentialTask?.value
+        guard selectedProfileActivationTasks.sealForShutdown(mutation) else {
+            traceConnectivity("termination-mutations-still-active", level: .failure)
+            return false
+        }
         traceConnectivity("application-terminating")
         runtimeGeneration += 1
         reconnectTask?.cancel()
@@ -4344,15 +5357,55 @@ final class NodeBootstrapModel {
         NSLog("[APP-OWNERSHIP] pid=%d stage=profile-checkpoint", ProcessInfo.processInfo.processIdentifier)
         try? await profileRuntimeManager.checkpoint(lifecycle: .stopping)
         NSLog("[APP-OWNERSHIP] pid=%d stage=bootstrap-shutdown-return", ProcessInfo.processInfo.processIdentifier)
+        terminationCompleted = true
+        return true
     }
 
     func applicationDidEnterBackground() async {
+        guard !terminationInProgress else { return }
+        selectedProfileActivationAdmission.invalidateRequests()
         cancelCredentialRecovery()
         let previousActivity = applicationActivity
+        let activityToken = UUID()
+        activityChangeToken = activityToken
         applicationActivity = .background
+        let reentrantActivation = selectedProfileActivationTasks.cancelActivationIfReentrant()
+        let transition = selectedProfileActivationTasks.currentRuntimeTransitionCompletion
+        if reentrantActivation || transition != nil {
+            backgroundCleanupPending = true
+            let backgroundID = UUID()
+            let activation = selectedProfileActivationTasks.currentActivationCompletion
+            if transition != nil { activation?.cancel() }
+            let task = Task.detached { @MainActor [weak self] in
+                await transition?.value
+                await activation?.value
+                guard let self else { return }
+                defer { self.backgroundCompletions.removeValue(forKey: backgroundID) }
+                guard self.applicationActivity == .background,
+                      self.activityChangeToken == activityToken else { return }
+                await self.applicationDidEnterBackground()
+            }
+            backgroundCompletions[backgroundID] = task
+            traceConnectivity("background-activation-drain-deferred")
+            return
+        }
+        let backgroundID = UUID()
+        let completion = AsyncStream<Void>.makeStream()
+        backgroundCompletions[backgroundID] = Task { for await _ in completion.stream {} }
+        defer {
+            completion.continuation.finish()
+            backgroundCompletions.removeValue(forKey: backgroundID)
+        }
+        guard let mutation = try? await selectedProfileActivationTasks.beginMutation() else {
+            traceConnectivity("background-activation-drain-reentrant", level: .failure)
+            return
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         await credentialTask?.value
         traceConnectivity("application-background previous=\(previousActivity.rawValue)")
-        guard previousActivity != .background else { return }
+        guard applicationActivity == .background else { return }
+        guard previousActivity != .background || backgroundCleanupPending else { return }
+        backgroundCleanupPending = false
         guard activeRuntime != nil else {
             await statusPermissions?.checkpointStopped()
             return
@@ -4363,6 +5416,11 @@ final class NodeBootstrapModel {
         reconnectAttemptID = nil
         runtimeTransitionTask?.cancel()
         await queueRuntimeTransition { model in
+            guard model.applicationActivity == .background else {
+                model.backgroundCleanupPending = true
+                model.traceConnectivity("background-stop-skipped activity-changed")
+                return
+            }
             model.stopObservingAuthenticatedPeers()
             model.stopObservingLocalNetwork()
             await model.lanRuntimeManager.stop(reason: .applicationBackgrounded)
@@ -4379,13 +5437,42 @@ final class NodeBootstrapModel {
     }
 
     func applicationBecameActive() async {
+        guard !terminationInProgress else { return }
         let previousActivity = applicationActivity
+        let activityToken = UUID()
+        activityChangeToken = activityToken
         applicationActivity = .active
         traceConnectivity("application-active previous=\(previousActivity.rawValue)")
         guard !applicationStartupInProgress else {
             traceConnectivity("application-active ignored=startup-in-progress")
             return
         }
+        let pendingBackground = Array(backgroundCompletions.values)
+        let inTransition = selectedProfileActivationTasks.isExecutingRuntimeTransition
+        let inActivation = selectedProfileActivationTasks.isExecutingManagedActivation
+        if inTransition || inActivation {
+            let transition = inTransition ? selectedProfileActivationTasks.currentRuntimeTransitionCompletion : nil
+            let activation = inActivation ? selectedProfileActivationTasks.currentActivationCompletion : nil
+            Task.detached { @MainActor [weak self] in
+                await transition?.value
+                await activation?.value
+                for completion in pendingBackground { await completion.value }
+                guard let self, self.applicationActivity == .active,
+                      self.activityChangeToken == activityToken else { return }
+                await self.finishForeground(previousActivity: previousActivity, activityToken: activityToken)
+            }
+            traceConnectivity("foreground-background-drain-deferred")
+            return
+        }
+        if !pendingBackground.isEmpty {
+            for completion in pendingBackground { await completion.value }
+            guard applicationActivity == .active, activityChangeToken == activityToken, !Task.isCancelled else { return }
+        }
+        await finishForeground(previousActivity: previousActivity, activityToken: activityToken)
+    }
+
+    private func finishForeground(previousActivity: ApplicationActivity, activityToken: UUID) async {
+        guard applicationActivity == .active, activityChangeToken == activityToken, !Task.isCancelled else { return }
         if credentialStatus?.retriesAutomatically == true || credentialStatus == .preparing {
             await enrollAndRecoverTrust()
             return
@@ -4400,7 +5487,7 @@ final class NodeBootstrapModel {
         } catch {
             return
         }
-        guard applicationActivity == .active, !Task.isCancelled else { return }
+        guard applicationActivity == .active, activityChangeToken == activityToken, !Task.isCancelled else { return }
         if state == .ready {
             // The background transition already stopped the runtime. Queue a
             // fresh start without issuing a second, redundant stop.
@@ -4559,7 +5646,9 @@ final class NodeBootstrapModel {
     private func refreshOwnedNetworks() async {
         let profiles: [NetworkProfile]
         do {
-            profiles = try await profileRuntimeManager.profiles()
+            profiles = try await retryProfileRegistryRead {
+                try await profileRuntimeManager.profiles()
+            }
             profileRegistryLoadFailure = nil
         } catch {
             profileRegistryLoadFailure = Self.describe(error)
@@ -4886,6 +5975,8 @@ final class NodeBootstrapModel {
     }
 
     private func adoptSharedNetworkName(_ displayName: String) async {
+        guard let mutation = await beginSelectedProfileMutation() else { return }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         guard let profile = selectedProfile else { return }
         let normalizedName = displayName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !normalizedName.isEmpty, normalizedName != profile.displayName else { return }
@@ -4906,7 +5997,10 @@ final class NodeBootstrapModel {
                     messageStoreID: activeRuntime.messageStoreID,
                     mailboxMetadataURL: activeRuntime.mailboxMetadataURL,
                     paths: activeRuntime.paths,
-                    dataState: activeRuntime.dataState
+                    dataState: activeRuntime.dataState,
+                    lanOwnership: activeRuntime.lanOwnership,
+                    channelStoreAttachment: activeRuntime.channelStoreAttachment,
+                    cancellationUncertainty: activeRuntime.cancellationUncertainty
                 )
             }
             await refreshOwnedNetworks()
@@ -4915,7 +6009,17 @@ final class NodeBootstrapModel {
         }
     }
 
-    private func queueRuntimeTransition(
+    private func beginSelectedProfileMutation() async -> SelectedProfileActivationAdmission.MutationLease? {
+        do {
+            return try await selectedProfileActivationTasks.beginMutation()
+        } catch {
+            statusMessage = "The network cannot be changed while channel activation is finishing. Try again."
+            return nil
+        }
+    }
+
+    func queueRuntimeTransition(
+        skipIfCancelled: Bool = false,
         _ operation: @escaping @MainActor (NodeBootstrapModel) async -> Void
     ) async {
         let transitionID = UUID()
@@ -4936,12 +6040,20 @@ final class NodeBootstrapModel {
                 transitionTrace.close(.cancelled)
                 return
             }
+            if skipIfCancelled && Task.isCancelled {
+                transitionTrace.record(.transitionWait, .cancelled, since: queuedAt)
+                transitionTrace.close(.cancelled)
+                self.traceConnectivity("transition-skipped id=\(transitionID)")
+                return
+            }
             transitionTrace.record(.transitionWait, .completed, since: queuedAt)
             let enteredAt = transitionTrace.instant()
             transitionTrace.record(.transition, .began)
             self.traceConnectivity("transition-enter id=\(transitionID)")
             await RuntimeLifecycleDiagnostics.$transitionID.withValue(transitionID) {
-                await operation(self)
+                await self.selectedProfileActivationTasks.withRuntimeTransition {
+                    await operation(self)
+                }
             }
             transitionTrace.record(.transition, Task.isCancelled ? .cancelled : .completed, since: enteredAt)
             transitionTrace.close(Task.isCancelled ? .cancelled : .completed)
@@ -4955,17 +6067,34 @@ final class NodeBootstrapModel {
         }
     }
 
-    private func startLANRuntime(
+    func startLANRuntime(
         configuration: DevelopmentAuthorityConfiguration,
         runtime: ApplicationProfileRuntime,
         forceRestart: Bool
     ) async {
+        guard !Task.isCancelled else { return }
+        let mutation: SelectedProfileActivationAdmission.MutationLease
+        do {
+            mutation = try await selectedProfileActivationTasks.beginRuntimeRestartMutation()
+        } catch SelectedProfileActivationTaskCoordinator.Failure.runtimeTransitionWouldWaitForActivation {
+            traceConnectivity("runtime-start-activation-drain-deferred", level: .failure)
+            activeNetworkConnectivity = .failed
+            statusMessage = "Local Network restart was interrupted while channel activation finishes. Reconnect to retry."
+            return
+        } catch {
+            traceConnectivity("runtime-start-activation-admission-failed", level: .failure)
+            activeNetworkConnectivity = .failed
+            statusMessage = "Local Network could not restart safely. Reconnect to retry."
+            return
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         traceConnectivity("runtime-restart-enter forceRestart=\(forceRestart)")
         defer { traceConnectivity("runtime-restart-return") }
+        // A cancelled queued restart must not invalidate a newer transition.
+        guard !Task.isCancelled else { return }
         runtimeGeneration += 1
         let generation = runtimeGeneration
         activeNetworkConnectivity = .reconnecting
-        guard !Task.isCancelled else { return }
         if forceRestart {
             stopObservingAuthenticatedPeers()
             stopObservingLocalNetwork()
@@ -5120,7 +6249,20 @@ final class NodeBootstrapModel {
         }
     }
 
-    private func removeRevokedActiveNetwork() async {
+    func removeRevokedActiveNetwork() async {
+        let revokedProfileID = selectedProfile?.id
+        if selectedProfileActivationTasks.deferRevocationIfReentrant({ [weak self] in
+            guard let self, self.selectedProfile?.id == revokedProfileID else { return }
+            await self.removeRevokedActiveNetwork()
+        }) {
+            return
+        }
+        guard let mutation = try? await selectedProfileActivationTasks.beginMutation() else {
+            state = .failed
+            statusMessage = "The revoked network could not be safely disconnected. Try again."
+            return
+        }
+        defer { try? selectedProfileActivationTasks.endMutation(mutation) }
         refreshRevocationPresentation()
         let credentialIsRevoked = selectedProfile.map { profile in
             activeConfiguration.map {
@@ -5140,6 +6282,7 @@ final class NodeBootstrapModel {
                 dataDisposition: .keepLocalData,
                 archiveReason: credentialIsRevoked ? .membershipRevoked : nil
             )
+            guard state != .failed else { return }
         } else {
             state = .needsConfiguration
         }
@@ -5148,12 +6291,13 @@ final class NodeBootstrapModel {
 
     private func beginObservingAuthenticatedPeers(generation: Int? = nil) async {
         let observedGeneration = generation ?? runtimeGeneration
+        guard !Task.isCancelled, observedGeneration == runtimeGeneration else { return }
         stopObservingAuthenticatedPeers()
-        guard observedGeneration == runtimeGeneration else { return }
         let initialPeerIDs = await lanRuntimeManager.authenticatedPeerIDs()
-        guard observedGeneration == runtimeGeneration else { return }
+        guard !Task.isCancelled, observedGeneration == runtimeGeneration else { return }
         beginPeerDiscovery(with: initialPeerIDs, generation: observedGeneration)
         let updates = await lanRuntimeManager.authenticatedPeerIDUpdates()
+        guard !Task.isCancelled, observedGeneration == runtimeGeneration else { return }
         peerObservationTask = Task { @MainActor [weak self] in
             for await peerIDs in updates {
                 guard !Task.isCancelled,
@@ -5161,6 +6305,12 @@ final class NodeBootstrapModel {
                 guard let self else { return }
                 self.applyAuthenticatedPeerIDs(peerIDs)
                 let members = await self.lanRuntimeManager.memberSummaries()
+                // A shutdown update can arrive after the manager has discarded
+                // its membership directory but before this observer is cancelled.
+                // Do not replace the last verified presentation with that empty
+                // stopped-runtime result.
+                if let manager = self.lanRuntimeManager as? ApplicationLANRuntimeManager,
+                   !(await manager.running()) { return }
                 guard !Task.isCancelled, self.runtimeGeneration == observedGeneration else { return }
                 self.networkMembers = members.filter { $0.id != self.nodeID }
                 self.refreshRevocationPresentation()
@@ -5170,9 +6320,10 @@ final class NodeBootstrapModel {
     }
 
     private func beginObservingLocalNetwork(generation: Int) async {
+        guard !Task.isCancelled, generation == runtimeGeneration else { return }
         tlsHealthTask?.cancel()
         let tlsUpdates = await lanRuntimeManager.peerTLSFailureUpdates()
-        guard generation == runtimeGeneration else { return }
+        guard !Task.isCancelled, generation == runtimeGeneration else { return }
         tlsHealthTask = Task { @MainActor [weak self] in
             for await count in tlsUpdates {
                 guard !Task.isCancelled, let self, self.runtimeGeneration == generation else { return }
@@ -5182,10 +6333,10 @@ final class NodeBootstrapModel {
         localNetworkObservationTask?.cancel()
         localNetworkPermissionTask?.cancel()
         let denied = await lanRuntimeManager.localNetworkPermissionDenied()
-        guard generation == runtimeGeneration else { return }
+        guard !Task.isCancelled, generation == runtimeGeneration else { return }
         applyLocalNetworkPermission(denied, generation: generation)
         let permissionUpdates = await lanRuntimeManager.localNetworkPermissionUpdates()
-        guard generation == runtimeGeneration else { return }
+        guard !Task.isCancelled, generation == runtimeGeneration else { return }
         localNetworkPermissionTask = Task { @MainActor [weak self] in
             for await denied in permissionUpdates {
                 guard !Task.isCancelled, let self,
@@ -5199,6 +6350,7 @@ final class NodeBootstrapModel {
             }
         }
         let updates = await lanRuntimeManager.localNetworkAvailabilityUpdates()
+        guard !Task.isCancelled, generation == runtimeGeneration else { return }
         localNetworkObservationTask = Task { @MainActor [weak self] in
             for await isAvailable in updates {
                 guard !Task.isCancelled,
@@ -5429,6 +6581,8 @@ final class NodeBootstrapModel {
                 return "The network runtime was not active when setup attempted to stop it."
             case .checkpointGenerationExhausted:
                 return "The network runtime could not save another lifecycle checkpoint."
+            case .transitionInProgress:
+                return "A network change is already in progress. Try again when it finishes."
             }
         }
         if let error = error as? AuthoritativeNetworkCreationError {

@@ -8,11 +8,152 @@ import BeakrNetSecurity
 import BeakrNetCore
 import BeakrNetData
 import BeakrNetAuthority
+import BeakrNetHost
 
 @Suite("Production LAN TLS certificate admission",
        .enabled(if: ProcessInfo.processInfo.environment["BEAKRNET_RUN_PRODUCTION_TLS_INTEGRATION"] == "1"),
        .serialized)
 struct ProductionLANTLSIntegrationTests {
+    @Test("Two logical channels persist over production mutual TLS", .timeLimit(.minutes(2)))
+    func logicalChannelsOverMutualTLS() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("beakr-channels-mtls-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = CertificateFixture(root: root)
+        try fixture.createCA("channels")
+        let anchor = try fixture.certificate("channels")
+        let left = NodeIdentity(), right = NodeIdentity(), authority = CredentialAuthority(), network = NetworkID()
+        let leftTLS = try fixture.identity("left", ca: "channels", node: left)
+        let rightTLS = try fixture.identity("right", ca: "channels", node: right)
+        let leftCertificate = try fixture.certificate("left"), rightCertificate = try fixture.certificate("right")
+        let now = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970))
+        let leftCredential = try authority.issue(nodeID: left.nodeID, nodePublicKey: left.publicKeyRepresentation,
+            networkID: network, environment: "channels-test", validity: 3_600, serviceScopes: ["lan"], now: now)
+        let rightCredential = try authority.issue(nodeID: right.nodeID, nodePublicKey: right.publicKeyRepresentation,
+            networkID: network, environment: "channels-test", validity: 3_600, serviceScopes: ["lan"], now: now)
+        let snapshot = try authority.issueRevocationSnapshot(revocations: [], now: now)
+        func configuration(_ node: NodeIdentity, _ credential: NodeCredential, _ certificate: SecCertificate) -> LANTransportConfiguration {
+            LANTransportConfiguration(identity: node, credential: credential,
+                trustedAuthorityPublicKey: authority.publicKeyRepresentation, networkID: network,
+                environment: "channels-test", revocationSnapshot: snapshot,
+                localCertificateDER: SecCertificateCopyData(certificate) as Data,
+                localCertificatePublicKey: node.publicKeyRepresentation,
+                capabilities: .init(maximumEnvelopeBytes: 512_000, preservesOrder: true,
+                    supportsImmediateDelivery: true, supportsQueuedDelivery: true, supportsBackgroundDelivery: false), now: { now })
+        }
+        let leftConfig = configuration(left, leftCredential, leftCertificate)
+        let rightConfig = configuration(right, rightCredential, rightCertificate)
+        let contexts = try PersistentContextRegistry.open(fileURL: root.appendingPathComponent("contexts.json"), contextsRootURL: root.appendingPathComponent("contexts"))
+        let profile = try NetworkProfile(networkID: network, localNodeID: right.nodeID, displayName: "mTLS receiver")
+        let context = try await contexts.resolve(for: profile)
+        let url = await contexts.channelRecordsURL(for: context)
+        let store = try ContextChannelStore.open(fileURL: url, context: context, profileID: profile.id, networkID: network)
+        let leftState = LogicalDataChannelState(networkID: network, localNodeID: left.nodeID, peerNodeID: right.nodeID)
+        let rightState = LogicalDataChannelState(networkID: network, localNodeID: right.nodeID, peerNodeID: left.nodeID)
+        await leftState.setGranted(true); await rightState.setGranted(true)
+        let writer = LogicalChannelStoreWriter(state: rightState, store: store)
+        let distributor = RevocationSnapshotDistributor(trustedAuthorityPublicKey: authority.publicKeyRepresentation)
+        _ = try await distributor.publish(snapshot)
+        let leftPolicy = ProfileRoutePolicyController(), rightPolicy = ProfileRoutePolicyController()
+        await leftPolicy.setAllRoutesPermitted(true); await leftPolicy.setLANPermitted(true)
+        await rightPolicy.setAllRoutesPermitted(true); await rightPolicy.setLANPermitted(true)
+        // The sender also needs an explicitly provisioned writer for its channel state.
+        let leftProfile = NetworkProfileID()
+        let leftContext = ContextRecord(displayName: "mTLS sender", knownNetworkIDs: [network], attachedProfileIDs: [leftProfile])
+        let leftStore = try ContextChannelStore.open(fileURL: root.appendingPathComponent("left.json"), context: leftContext, profileID: leftProfile, networkID: network)
+        let leftWriter = LogicalChannelStoreWriter(state: leftState, store: leftStore)
+        let leftRegistry = ProfileConnectionRegistry(networkID: network, localNodeID: left.nodeID, revocations: distributor, routePolicy: leftPolicy, logicalChannelProvision: .init(writer: leftWriter))
+        let rightRegistry = ProfileConnectionRegistry(networkID: network, localNodeID: right.nodeID, revocations: distributor, routePolicy: rightPolicy, logicalChannelProvision: .init(writer: writer))
+        let leftController = ProfileLANConnectionController(registry: leftRegistry, configuration: leftConfig)
+        let rightController = ProfileLANConnectionController(registry: rightRegistry, configuration: rightConfig)
+        let session = SessionID(), nonce = Data(repeating: 0x37, count: 32)
+        try await connect(client: leftTLS, server: rightTLS, anchor: anchor, rejectingSide: nil) { client, server in
+            let deadline = Task { try? await Task.sleep(for: .seconds(15)); if !Task.isCancelled { client.cancel(); server.cancel() } }
+            defer { deadline.cancel() }
+            let outgoing = NetworkBonjourConnection(connection: client), incoming = NetworkBonjourConnection(connection: server)
+            async let leftConnection = leftController.authenticateAndAdmit(connection: outgoing, role: .initiator,
+                expectedPeerNodeID: right.nodeID, advertisementNonce: nonce, sessionID: session)
+            async let rightConnection = rightController.authenticateAndAdmit(connection: incoming, role: .acceptor,
+                expectedPeerNodeID: left.nodeID, advertisementNonce: nonce, sessionID: session)
+            let (sender, receiver) = try await (leftConnection, rightConnection)
+            let ready = ContinuousClock.now.advanced(by: .seconds(3))
+            while ContinuousClock.now < ready {
+                if await sender.routeOwner.logicalChannelCapabilityStatus() == .available(2), await receiver.routeOwner.logicalChannelCapabilityStatus() == .available(2) { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(await sender.routeOwner.logicalChannelCapabilityStatus() == .available(2))
+            try #require(await receiver.routeOwner.logicalChannelCapabilityStatus() == .available(2))
+            let first = try await sender.routeOwner.openLogicalDataChannel(), second = try await sender.routeOwner.openLogicalDataChannel()
+            let opened = ContinuousClock.now.advanced(by: .seconds(3))
+            while ContinuousClock.now < opened {
+                if await leftState.status(channel: first) == .open, await leftState.status(channel: second) == .open { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            try #require(await leftState.status(channel: first) == .open)
+            try #require(await leftState.status(channel: second) == .open)
+            try await sender.routeOwner.sendLogicalData(Data("one".utf8), channel: first)
+            try await sender.routeOwner.sendLogicalData(Data("two".utf8), channel: second)
+            let saved = ContinuousClock.now.advanced(by: .seconds(3))
+            while try await store.snapshot().count < 2, ContinuousClock.now < saved { try await Task.sleep(for: .milliseconds(10)) }
+            let records = try await store.snapshot()
+            #expect(Set(records.map(\.channelID)) == Set([first, second]))
+            #expect(Set(records.map(\.body)) == Set([Data("one".utf8), Data("two".utf8)]))
+            #expect(records.contains { $0.channelID == first && $0.body == Data("one".utf8) && $0.sourceNodeID == left.nodeID })
+            #expect(records.contains { $0.channelID == second && $0.body == Data("two".utf8) && $0.sourceNodeID == left.nodeID })
+            try await sender.routeOwner.closeLogicalDataChannel(first)
+            let closed = ContinuousClock.now.advanced(by: .seconds(3))
+            while await leftState.status(channel: first) != .closed, ContinuousClock.now < closed { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(await leftState.status(channel: first) == .closed)
+            #expect(await rightState.status(channel: first) == .closed)
+            #expect(await leftState.status(channel: second) == .open)
+            #expect(await rightState.status(channel: second) == .open)
+            try await sender.routeOwner.sendLogicalData(Data("after close".utf8), channel: second)
+            let continued = ContinuousClock.now.advanced(by: .seconds(3))
+            while try await store.snapshot().count < 3, ContinuousClock.now < continued { try await Task.sleep(for: .milliseconds(10)) }
+            #expect(try await store.snapshot().contains { $0.channelID == second && $0.body == Data("after close".utf8) })
+            try await receiver.routeOwner.sendLogicalData(Data("reply".utf8), channel: second)
+            let replyDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+            while try await leftStore.snapshot().isEmpty, ContinuousClock.now < replyDeadline { try await Task.sleep(for: .milliseconds(10)) }
+            let replies = try await leftStore.snapshot()
+            #expect(replies.count == 1 && replies.first?.channelID == second && replies.first?.body == Data("reply".utf8))
+            #expect(replies.first?.sourceNodeID == right.nodeID && replies.first?.networkID == network)
+            await leftController.connectionEnded(outgoing.id); await rightController.connectionEnded(incoming.id)
+        }
+        let beforeRevocation = try await store.snapshot()
+        let revoked = try authority.issueRevocationSnapshot(revocations: [CredentialRevocation(
+            credentialID: leftCredential.claims.credentialID,
+            revokedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000), reason: "Disposable channel test"
+        )], now: now.addingTimeInterval(1))
+        _ = try await distributor.publish(revoked)
+        try await connect(client: leftTLS, server: rightTLS, anchor: anchor, rejectingSide: nil) { client, server in
+            let outgoing = NetworkBonjourConnection(connection: client), incoming = NetworkBonjourConnection(connection: server)
+            let initiator = Task {
+                try? await leftController.authenticateAndAdmit(connection: outgoing, role: .initiator,
+                    expectedPeerNodeID: right.nodeID, advertisementNonce: nonce, sessionID: session)
+            }
+            do {
+                _ = try await rightController.authenticateAndAdmit(connection: incoming, role: .acceptor,
+                    expectedPeerNodeID: left.nodeID, advertisementNonce: nonce, sessionID: session)
+                Issue.record("Revoked peer was admitted")
+            } catch {
+                #expect(error as? LANHandshakeError == .revokedCredential)
+            }
+            outgoing.cancel(); incoming.cancel()
+            _ = await initiator.value
+            await leftController.connectionEnded(outgoing.id); await rightController.connectionEnded(incoming.id)
+        }
+        #expect(await leftRegistry.peerCount() == 0)
+        #expect(await rightRegistry.peerCount() == 0)
+        #expect(try await store.snapshot() == beforeRevocation)
+        await leftWriter.retire(); await writer.retire()
+        let reopened = try ContextChannelStore.open(fileURL: url, context: context, profileID: profile.id, networkID: network)
+        #expect(try await reopened.snapshot().count == 3)
+        await reopened.retire()
+        let reopenedLeft = try ContextChannelStore.open(fileURL: root.appendingPathComponent("left.json"), context: leftContext, profileID: leftProfile, networkID: network)
+        let replies = try await reopenedLeft.snapshot()
+        #expect(replies.count == 1 && replies.first?.body == Data("reply".utf8) && replies.first?.sourceNodeID == right.nodeID)
+        await reopenedLeft.retire()
+    }
     @Test("TLS 1.3 mutual authentication accepts trusted identities and rejects invalid chains",
           .timeLimit(.minutes(2)))
     func certificateAdmission() async throws {

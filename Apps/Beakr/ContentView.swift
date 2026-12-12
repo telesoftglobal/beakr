@@ -220,6 +220,250 @@ private struct NetworkSectionInformationView: View {
     }
 }
 
+struct LocalChannelGrantControls: View {
+    let bootstrap: NodeBootstrapModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            ChannelGrantPanel(
+                status: bootstrap.localChannelGrantStatus,
+                members: bootstrap.networkMembers,
+                storeNeedsAttention: bootstrap.channelGrantStoreNeedsAttention,
+                savedItems: bootstrap.channelGrantSavedItems,
+                reconciliation: bootstrap.localChannelReconciliationStatus,
+                channelActionBusy: bootstrap.localChannelActionStatus == .working,
+                grant: { peer in Task { await bootstrap.grantLocalChannels(to: peer) } },
+                withdraw: { peer in Task { await bootstrap.withdrawLocalChannels(from: peer) } },
+                reconcile: { peer in Task { await bootstrap.reconcileLocalChannels(with: peer) } },
+                reconnect: { Task { await bootstrap.reconnectActiveNetwork() } }
+            )
+            if case .granted(let peer) = bootstrap.localChannelGrantStatus {
+                LocalChannelTransferControls(bootstrap: bootstrap, peer: peer)
+            }
+        }
+    }
+}
+
+struct ChannelGrantPanel: View {
+    let status: LocalChannelGrantStatus
+    let members: [NetworkMemberSummary]
+    let storeNeedsAttention: Bool
+    let savedItems: Int
+    let reconciliation: LocalChannelReconciliationStatus
+    let channelActionBusy: Bool
+    let grant: (UUID) -> Void
+    let withdraw: (UUID) -> Void
+    let reconcile: (UUID) -> Void
+    let reconnect: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Allow one network device to exchange channel data with this device. Received data is saved in this network’s local store.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            switch status {
+            case .unavailable:
+                Text("Select this network and wait until it is ready.")
+                    .foregroundStyle(.secondary)
+            case .none:
+                Menu("Allow a Device…") {
+                    ForEach(members) { member in
+                        Button {
+                            grant(member.id)
+                        } label: {
+                            Text("\(member.displayName) — \(member.id.uuidString)")
+                        }
+                        .accessibilityIdentifier("channelGrantDevice.\(member.id.uuidString)")
+                    }
+                }
+                .disabled(members.isEmpty)
+            case .changing:
+                ProgressView("Updating channel access…")
+            case .granted(let peer):
+                Text("Allowed locally: \(deviceName(peer))")
+                Text(peer.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                Button("Restore Suspended Channels") { reconcile(peer) }
+                    .disabled(reconciliation == .working || channelActionBusy)
+                switch reconciliation {
+                case .idle: EmptyView()
+                case .working: ProgressView("Restoring channels…")
+                case .noRoute: Text("Connect to this device before restoring channels.")
+                case .nothingSuspended: Text("No suspended channels were found on this connection.")
+                case .submitted: Text("Restore requests were sent. The other device must confirm each channel.")
+                case .needsAttention: Text("Channel restoration needs attention. Check the connection and try again.")
+                }
+                Button("Withdraw Channel Access") {
+                    withdraw(peer)
+                }
+                .disabled(reconciliation == .working || channelActionBusy)
+            case .withdrawn(let peer):
+                Text("Withdrawn: \(deviceName(peer))")
+                Text(peer.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                Button("Allow This Device Again") {
+                    grant(peer)
+                }
+                Button("Reconnect Messaging") {
+                    reconnect()
+                }
+            case .needsAttention:
+                Text("Channel access needs attention. Reconnect messaging and restart Beakr before trying again.")
+                    .foregroundStyle(.red)
+                Button("Reconnect Messaging") {
+                    reconnect()
+                }
+            }
+            if storeNeedsAttention {
+                Text("Some received channel data could not be saved. It may remain only in memory.")
+                    .foregroundStyle(.red)
+            }
+            if savedItems > 0 {
+                Text("Received channel items saved during this session: \(savedItems)")
+                    .font(.caption)
+                    .accessibilityIdentifier("channelSavedCount")
+            }
+            Text("Access lasts until you switch networks or close Beakr. Changing it stops messaging; reconnect to resume. Withdrawal is local and does not confirm the other device has closed its channels.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            Text("To choose a different device, switch away from this network and select it again.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func deviceName(_ id: UUID) -> String {
+        members.first(where: { $0.id == id })?.displayName ?? id.uuidString
+    }
+}
+
+private struct LocalChannelTransferControls: View {
+    let bootstrap: NodeBootstrapModel
+    let peer: UUID
+    @State private var draft = ""
+
+    private var busy: Bool {
+        bootstrap.localChannelActionStatus == .working || bootstrap.localChannelReconciliationStatus == .working
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Data Channels").font(.headline)
+            Button("Open Channel") {
+                Task { await bootstrap.performLocalChannelAction(.open, peerID: peer) }
+            }.disabled(busy)
+            TextField("Text to send", text: $draft)
+                .textFieldStyle(.roundedBorder)
+            Text("Send is local submission, not confirmation that the other device saved the data.")
+                .font(.caption).foregroundStyle(.secondary)
+            ForEach(bootstrap.localChannelStatuses.keys.sorted(by: { $0.uuidString < $1.uuidString }), id: \.self) { channel in
+                if let status = bootstrap.localChannelStatuses[channel] {
+                    VStack(alignment: .leading) {
+                        Text(channel.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(channelStatus(status)).font(.caption)
+                        HStack {
+                            Button("Send Text") {
+                                let text = draft
+                                Task { await bootstrap.performLocalChannelAction(.send(channel, text), peerID: peer) }
+                            }.disabled(busy || status != .open || draft.isEmpty)
+                                .accessibilityIdentifier("channelSend.\(channel.uuidString)")
+                            Button("Close Channel") {
+                                Task { await bootstrap.performLocalChannelAction(.close(channel), peerID: peer) }
+                            }.disabled(busy || status != .open)
+                                .accessibilityIdentifier("channelClose.\(channel.uuidString)")
+                        }
+                    }
+                }
+            }
+            switch bootstrap.localChannelActionStatus {
+            case .idle: EmptyView()
+            case .working: ProgressView("Updating channel…")
+            case .openSubmitted: Text("Channel open request submitted. Check its status above.")
+            case .closeSubmitted: Text("Channel close requested; confirmation may still be pending.")
+            case .dataSubmitted: Text("Text submitted locally; remote storage is not confirmed.")
+            case .noRoute: Text("Connect to this device before using channels.")
+            case .invalidData: Text("Enter text within the channel size limit.")
+            case .failed: Text("The channel action did not complete. Check the connection and try again.")
+            }
+            Text("Saved from this device").font(.headline)
+            if bootstrap.localSavedChannelItemsFailed {
+                Text("Saved channel items could not be read.").foregroundStyle(.red)
+            } else if bootstrap.localSavedChannelItems.isEmpty {
+                Text("No saved channel items from this device.").foregroundStyle(.secondary)
+            } else {
+                ForEach(bootstrap.localSavedChannelItems) { item in
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let text = String(data: item.body, encoding: .utf8) {
+                            Text(verbatim: text).textSelection(.enabled)
+                                .accessibilityIdentifier("savedChannelText.\(item.id.message.uuidString)")
+                        } else {
+                            Text("This item is not UTF-8 text.")
+                        }
+                        Text(item.id.channel.uuidString).font(.caption.monospaced()).textSelection(.enabled)
+                        Text(item.receivedAt, format: .dateTime).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .task(id: peer) {
+            while !Task.isCancelled {
+                await bootstrap.refreshLocalChannelStatuses(for: peer)
+                await bootstrap.refreshLocalSavedChannelItems(for: peer)
+                do { try await Task.sleep(for: .seconds(1)) } catch { break }
+            }
+        }
+    }
+
+    private func channelStatus(_ status: LogicalDataChannelState.ChannelStatus) -> LocalizedStringKey {
+        switch status {
+        case .opening: "Opening"
+        case .open: "Open"
+        case .suspended: "Suspended"
+        case .reconciling: "Restoring"
+        case .closing: "Closing"
+        case .closed: "Closed"
+        case .closedUnconfirmed: "Closed locally; peer confirmation unavailable"
+        }
+    }
+}
+
+#if DEBUG
+/// In-memory presentation fixture; it constructs no application model or store.
+struct ChannelGrantUITestFixture: View {
+    private let first = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1))
+    private let second = UUID(uuid: (0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2))
+    @State private var status: LocalChannelGrantStatus = .none
+    @State private var storeFailure = false
+    @State private var pendingPeer: UUID?
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                Text("Isolated channel UI fixture").accessibilityIdentifier("channelUIFixture")
+                ChannelGrantPanel(
+                    status: status,
+                    members: [NetworkMemberSummary(id: first, displayName: "Fixture Device"),
+                              NetworkMemberSummary(id: second, displayName: "Fixture Device")],
+                    storeNeedsAttention: storeFailure, savedItems: 0, reconciliation: .idle, channelActionBusy: false,
+                    grant: { peer in status = .changing(peer); pendingPeer = peer },
+                    withdraw: { peer in status = .withdrawn(peer) },
+                    reconcile: { _ in },
+                    reconnect: {}
+                )
+                Button("Finish Fixture Grant") {
+                    if let peer = pendingPeer { status = .granted(peer); pendingPeer = nil }
+                }
+                Button("Switch Fixture Profile") {
+                    pendingPeer = nil
+                    status = .none
+                    storeFailure = false
+                }
+                Button("Simulate Store Failure") { storeFailure = true }
+            }
+            .padding()
+        }
+    }
+}
+#endif
+
 private struct MessagingServicesView: View {
     let bootstrap: NodeBootstrapModel
     @State private var isSwitchingMessaging = false
@@ -321,12 +565,17 @@ private struct MessagingHealthDetailsView: View {
 private struct NetworkCredentialDetailsView: View {
     let bootstrap: NodeBootstrapModel
     let network: NetworkSummary
+    var scanRepairInvitation: (() -> Void)? = nil
+    var pasteRepairInvitation: (() -> Void)? = nil
 
     @State private var savedDetails: NetworkCredentialDetails?
     @State private var savedAuthority: String?
 
     private var displayedDetails: NetworkCredentialDetails {
-        network.isActive ? bootstrap.credentialDetails : (savedDetails ?? NetworkCredentialDetails())
+        if network.isActive, bootstrap.credentialDetails.accessExpiresAt != nil {
+            return bootstrap.credentialDetails
+        }
+        return savedDetails ?? NetworkCredentialDetails()
     }
 
     private var displayedAuthority: String? {
@@ -357,6 +606,21 @@ private struct NetworkCredentialDetailsView: View {
                 Text(bootstrap.statusMessage)
                     .font(.callout)
                     .textSelection(.enabled)
+                if bootstrap.credentialStatus == .expired,
+                   let accessExpiry = displayedDetails.accessExpiresAt,
+                   accessExpiry <= Date() {
+                    Text("This device’s network access has expired. Ask this network’s authority for a current invitation. Refresh does not renew device access.")
+                        .font(.callout)
+                    if let scanRepairInvitation, let pasteRepairInvitation {
+                        Menu("Use Renewal Invitation", systemImage: "qrcode") {
+                            Button("Scan QR Code", systemImage: "qrcode.viewfinder", action: scanRepairInvitation)
+                            Button("Paste", systemImage: "doc.on.clipboard", action: pasteRepairInvitation)
+                        }
+                    }
+                } else if bootstrap.credentialStatus == .waitingForAuthority || bootstrap.credentialStatus == .authorityStopped {
+                    Text("Make sure this network’s authority is running and reachable, then use Refresh below to update the signed trust records. Beakr also retries automatically when the authority is available.")
+                        .font(.callout)
+                }
             }
             TimelineView(.periodic(from: .now, by: 60)) { context in
                 VStack(spacing: 0) {
@@ -558,15 +822,16 @@ struct ContentView: View {
     init() {
         let inbox = ApplicationMessageInbox()
         let deliveryUpdates = ApplicationDeliveryUpdates()
+        let composer = MessageComposerModel(messagingService: UnconfiguredHostMessagingService(),
+                                            inbox: inbox, deliveryUpdates: deliveryUpdates)
         let lanRuntime = ApplicationLANRuntimeManager(
             inbox: inbox,
-            deliveryUpdates: deliveryUpdates
+            deliveryUpdates: deliveryUpdates,
+            mailboxMetadataAttachment: { url, id in composer.attachMailboxMetadata(fileURL: url, attachmentID: id) },
+            mailboxInboxAttachment: { token, id in composer.bindInboxAttachment(token, attachmentID: id) }
         )
-        _model = State(initialValue: MessageComposerModel(
-            messagingService: lanRuntime,
-            inbox: inbox,
-            deliveryUpdates: deliveryUpdates
-        ))
+        composer.replaceMessagingService(lanRuntime)
+        _model = State(initialValue: composer)
         _bootstrap = State(initialValue: NodeBootstrapModel(lanRuntimeManager: lanRuntime))
     }
 
@@ -583,12 +848,18 @@ struct ContentView: View {
     var body: some View {
 #if os(macOS)
         desktopContent
+            .safeAreaInset(edge: .bottom) {
+                deliveryConfirmationWarning
+            }
             .onOpenURL(perform: handleInvitationURL)
             .onChange(of: model.receivedFeedbackSequence) { _, _ in
                 NSSound(named: NSSound.Name("Glass"))?.play()
             }
 #else
         IOSMailRootView(model: model, bootstrap: bootstrap)
+            .safeAreaInset(edge: .bottom) {
+                deliveryConfirmationWarning
+            }
             .sensoryFeedback(.success, trigger: model.receivedFeedbackSequence)
             .onChange(of: model.receivedFeedbackSequence) { _, _ in
                 AudioServicesPlaySystemSound(1007)
@@ -643,6 +914,24 @@ struct ContentView: View {
             }
             .onOpenURL(perform: handleInvitationURL)
 #endif
+    }
+
+    @ViewBuilder
+    private var deliveryConfirmationWarning: some View {
+        VStack(alignment: .leading) {
+            if !model.deliveryConfirmationWarnings.isEmpty || model.deliveryDiagnosticOverflow {
+                Label("A delivery confirmation could not be saved. Delivery is uncertain.",
+                      systemImage: "exclamationmark.triangle")
+            }
+            if model.readReceiptObservationOverflow {
+                Label("Some opened receipts could not be checked. Opened status may be incomplete.",
+                      systemImage: "exclamationmark.triangle")
+            }
+        }
+        .font(.caption)
+        .padding(model.deliveryConfirmationWarnings.isEmpty && !model.deliveryDiagnosticOverflow && !model.readReceiptObservationOverflow ? 0 : 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.regularMaterial)
     }
 
     private func handleInvitationURL(_ url: URL) {
@@ -2837,6 +3126,14 @@ struct NetworkManagerWindow: View {
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
+            }
+
+            if network.isActive {
+                GroupBox("Channel Access") {
+                    LocalChannelGrantControls(bootstrap: bootstrap)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
             }
 
             VStack(alignment: .leading, spacing: 12) {
@@ -5708,6 +6005,10 @@ private struct IOSNetworkOverviewSection: View {
 
     var body: some View {
         Section {
+            if network.isActive, let status = network.credentialStatus, status != .preparing {
+                Button("Review Network Credentials", systemImage: "exclamationmark.shield", action: showDetails)
+                    .accessibilityHint("Shows the steps for resolving this network’s credential issue.")
+            }
             DisclosureGroup(isExpanded: $networkIsExpanded) {
                 DisclosureGroup(isExpanded: $membersAreExpanded) {
                     if localDeviceIsMember {
@@ -8363,7 +8664,18 @@ private struct IOSNetworkDetailView: View {
                     NetworkLastErrorDisclosure(
                         message: bootstrap.networkSessions.first(where: { $0.id == network.id })?.lastError
                     )
-                    NetworkCredentialDetailsView(bootstrap: bootstrap, network: network)
+                    NetworkCredentialDetailsView(
+                        bootstrap: bootstrap,
+                        network: network,
+                        scanRepairInvitation: { scanRepairInvitation(network.id) },
+                        pasteRepairInvitation: { pasteRepairInvitation(network.id) }
+                    )
+                }
+
+                if network.isActive {
+                    Section("Channel Access") {
+                        LocalChannelGrantControls(bootstrap: bootstrap)
+                    }
                 }
 
                 Section {
@@ -9628,6 +9940,7 @@ private extension MessageDeliveryState {
         case .sent: "Sent"
         case .delivered: "Delivered"
         case .failed: "Not Queued"
+        case .cancelled: "Cancelled locally"
         }
     }
 
@@ -9643,6 +9956,8 @@ private extension MessageDeliveryState {
             "Delivered"
         case .failed:
             "Not Queued"
+        case .cancelled:
+            "Cancelled locally"
         }
     }
 
@@ -9658,6 +9973,8 @@ private extension MessageDeliveryState {
             "checkmark.circle.fill"
         case .failed:
             "exclamationmark.triangle"
+        case .cancelled:
+            "xmark.circle"
         }
     }
 
@@ -9673,6 +9990,8 @@ private extension MessageDeliveryState {
             .green
         case .failed:
             .orange
+        case .cancelled:
+            .secondary
         }
     }
 }

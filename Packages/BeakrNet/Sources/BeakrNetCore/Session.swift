@@ -24,7 +24,21 @@ public enum SessionAcceptance: Equatable, Sendable {
     case duplicate
     case wrongNetwork
     case wrongSession
+    case wrongSource
     case wrongDestination
+}
+
+public enum SessionQueueAdmission: Equatable, Sendable {
+    case queued
+    case alreadyQueued
+    case conflictingMessageID
+    case wrongSession
+}
+
+public enum SessionAttemptAdmission: Equatable, Sendable {
+    case recorded(attemptCount: Int)
+    case missing
+    case conflictingMessageID
 }
 
 public actor BeakrNetSession {
@@ -95,12 +109,15 @@ public actor BeakrNetSession {
         diagnosticHistory.append(.stateChanged(.ended))
     }
 
-    public func queueForDelivery(_ envelope: BeakrNetEnvelope, now: Date = Date()) throws {
+    @discardableResult
+    public func queueForDelivery(_ envelope: BeakrNetEnvelope, now: Date = Date()) throws -> SessionQueueAdmission {
         guard envelope.networkID == networkID,
               envelope.sessionID == id,
               envelope.sourceNodeID == localNodeID,
-              envelope.destinationNodeID == remoteNodeID else { return }
-        guard pendingDeliveries[envelope.messageID] == nil else { return }
+              envelope.destinationNodeID == remoteNodeID else { return .wrongSession }
+        if let pending = pendingDeliveries[envelope.messageID] {
+            return pending.envelope == envelope ? .alreadyQueued : .conflictingMessageID
+        }
         try envelope.validate(now: now)
 
         pendingDeliveries[envelope.messageID] = PendingDelivery(envelope: envelope)
@@ -110,6 +127,7 @@ public actor BeakrNetSession {
                 sequenceNumber: envelope.sequenceNumber
             )
         )
+        return .queued
     }
 
     public func recordDeliveryAttempt(
@@ -125,6 +143,17 @@ public actor BeakrNetSession {
         lastActivityAt = now
     }
 
+    /// Compares and updates the pending envelope in one session actor turn.
+    public func recordDeliveryAttempt(matching envelope: BeakrNetEnvelope, now: Date = Date()) -> SessionAttemptAdmission {
+        guard var pending = pendingDeliveries[envelope.messageID] else { return .missing }
+        guard pending.envelope == envelope else { return .conflictingMessageID }
+        pending.recordAttempt(at: now)
+        pendingDeliveries[envelope.messageID] = pending
+        diagnosticHistory.append(.deliveryAttempted(messageID: envelope.messageID, attempt: pending.attemptCount))
+        lastActivityAt = now
+        return .recorded(attemptCount: pending.attemptCount)
+    }
+
     @discardableResult
     public func acknowledge(_ acknowledgement: DeliveryAcknowledgement) -> Bool {
         guard acknowledgement.networkID == networkID,
@@ -134,6 +163,12 @@ public actor BeakrNetSession {
         }
         diagnosticHistory.append(.deliveryAcknowledged(messageID: acknowledgement.messageID))
         return true
+    }
+
+    /// Finalizes only the pending envelope that was validated before a commit.
+    public func acknowledge(_ acknowledgement: DeliveryAcknowledgement, matching envelope: BeakrNetEnvelope) -> Bool {
+        guard pendingDeliveries[acknowledgement.messageID]?.envelope == envelope else { return false }
+        return acknowledge(acknowledgement)
     }
 
     public func pendingDelivery(for messageID: MessageID) -> PendingDelivery? {
@@ -156,9 +191,22 @@ public actor BeakrNetSession {
         return true
     }
 
+    @discardableResult
+    public func cancelPendingDelivery(matching envelope: BeakrNetEnvelope) -> Bool {
+        guard pendingDeliveries[envelope.messageID]?.envelope == envelope else { return false }
+        return removePendingDelivery(for: envelope.messageID, reason: .cancelled)
+    }
+
+    @discardableResult
+    public func expirePendingDelivery(matching envelope: BeakrNetEnvelope) -> Bool {
+        guard pendingDeliveries[envelope.messageID]?.envelope == envelope else { return false }
+        return removePendingDelivery(for: envelope.messageID, reason: .expired)
+    }
+
     public func accept(_ envelope: BeakrNetEnvelope, now: Date = Date()) throws -> SessionAcceptance {
         guard envelope.networkID == networkID else { return .wrongNetwork }
         guard envelope.sessionID == id else { return .wrongSession }
+        guard envelope.sourceNodeID == remoteNodeID else { return .wrongSource }
         guard envelope.destinationNodeID == localNodeID else { return .wrongDestination }
         try envelope.validate(now: now)
         guard receivedMessageIDs.insert(envelope.messageID).inserted else {

@@ -125,6 +125,34 @@ struct CertificateEnrollmentTests {
         #expect(try CertificateEnrollmentResponseWireCodec.decode(encoded) == response)
     }
 
+    @Test("Extreme certificate timestamps are rejected without overflow")
+    func extremeResponseTimestamps() throws {
+        let fixture = try Fixture()
+        let response = CertificateEnrollmentResponse(requestID: fixture.request.requestID,
+            authorityID: fixture.authority.authorityID, nodeID: fixture.identity.nodeID,
+            nodePublicKey: fixture.identity.publicKeyRepresentation, issuedAtMilliseconds: .min,
+            expiresAtMilliseconds: .max, leafCertificateDER: Data("leaf".utf8),
+            certificateChainDER: [], authoritySignature: Data())
+        #expect(throws: CertificateEnrollmentResponseError.excessiveValidity) {
+            try CertificateEnrollmentResponseVerifier.verify(response, for: fixture.request,
+                trustedAuthorityPublicKey: fixture.authority.publicKeyRepresentation)
+        }
+    }
+
+    @Test("Extreme challenge timestamps are rejected without overflow")
+    func extremeChallengeTimestamps() async throws {
+        let fixture = try Fixture()
+        let challenge = CertificateEnrollmentChallenge(authorityID: fixture.authority.authorityID,
+            environment: fixture.environment, nonce: Data(repeating: 7, count: 32),
+            issuedAtMilliseconds: .min, expiresAtMilliseconds: .max)
+        let request = try CertificateEnrollmentRequest.signed(identity: fixture.identity,
+            credential: fixture.request.credential, environment: fixture.environment,
+            challenge: challenge, requestedValidity: 86_400)
+        await #expect(throws: CertificateEnrollmentError.invalidChallenge) {
+            try await fixture.validator.validate(request, now: fixture.now)
+        }
+    }
+
     @Test("Changing issued certificate bytes invalidates the response")
     func tamperedResponse() async throws {
         let fixture = try Fixture()

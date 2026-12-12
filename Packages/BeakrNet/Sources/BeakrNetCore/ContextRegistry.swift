@@ -212,6 +212,12 @@ public actor PersistentContextRegistry {
             .appendingPathComponent("messages.json")
     }
 
+    /// A separate file in the Context's existing message-store namespace.
+    public func channelRecordsURL(for context: ContextRecord) -> URL {
+        messageStoreURL(for: context).deletingLastPathComponent()
+            .appendingPathComponent("channel-records.json")
+    }
+
     public func mailboxMetadataURL(for context: ContextRecord) -> URL {
         storageRoot(for: context.id)
             .appendingPathComponent("Mailbox", isDirectory: true)

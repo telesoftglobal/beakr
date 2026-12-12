@@ -283,6 +283,10 @@ final class CertificateLifecycleCoordinator {
         case .retryScheduled(let retryAt, _):
             nextRenewalAt = retryAt
             certificateStatus = "Using current certificate"
+        case .alreadyInProgress:
+            return
+        case .cancelled:
+            certificateStatus = "Using current certificate"
         }
     }
 

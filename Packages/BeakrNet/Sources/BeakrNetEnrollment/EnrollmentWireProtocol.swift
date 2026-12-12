@@ -690,7 +690,8 @@ public enum EnrollmentWireVerifier {
                 trustedAuthorityPublicKey: request.invitation.authorityPublicKey,
                 revokedCredentialIDs: Set(approval.revocations.claims.revocations.map(\.credentialID)),
                 now: now,
-                allowedClockSkew: allowedClockSkew
+                allowedClockSkew: allowedClockSkew,
+                allowExpiredRecords: true
             )
         } catch { throw EnrollmentWireError.invalidMembership }
         do {

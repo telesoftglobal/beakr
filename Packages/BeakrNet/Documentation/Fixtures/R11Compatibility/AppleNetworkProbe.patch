@@ -1,0 +1,108 @@
+--- a/Tests/BeakrNetAppleIntegrationTests/AppleNetworkIntegrationTests.swift
++++ b/Tests/BeakrNetAppleIntegrationTests/AppleNetworkIntegrationTests.swift
+@@ -5,6 +5,7 @@
+ import BeakrNetAuthority
+ import BeakrNetCore
+ import BeakrNetData
++import BeakrNetHost
+ import BeakrNetSecurity
+ 
+ @Suite(
+@@ -148,7 +149,61 @@
+             defer { group.cancelAll() }
+             guard let result = try await group.next() else { throw IntegrationError.streamEnded }
+             return result
++        }
++    }
++
++    @Test("Capability probe amid text over authenticated TLS", .timeLimit(.minutes(1)), arguments: [false, true])
++    func compatibilityProbe(reverse: Bool) async throws {
++        let fixture = try Fixture(loopbackOnly: true)
++        defer { fixture.cancel() }
++        let connections = try await fixture.connectLoopback()
++        defer { connections.client.cancel(); connections.server.cancel() }
++        let transports = try await fixture.authenticate(connections, reverseRoles: reverse)
++        let reference = fixture.envelope()
++        let sender = reverse ? transports.server : transports.client
++        let receiver = reverse ? transports.client : transports.server
++        let source = reverse ? reference.destinationNodeID : reference.sourceNodeID
++        let destination = reverse ? reference.sourceNodeID : reference.destinationNodeID
++        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
++        defer { try? FileManager.default.removeItem(at: root) }
++        let state = try await PersistentDataState.open(fileURL: root.appendingPathComponent("inbox.json"))
++        let inbox = ApplicationMessageInbox()
++        await inbox.attach(state, context: MessageProvenanceContext(profileID: UUID(), authorityID: UUID(), authorityEndpoint: "https://fixture.invalid", localCredentialID: UUID()))
++        let calls = ProbeCallCollector()
++        let session = BeakrNetSession(id: reference.sessionID, networkID: reference.networkID, localNodeID: destination, remoteNodeID: source, state: .active)
++        let coordinator = PeerRouteCoordinator(networkID: reference.networkID, remoteNodeID: source)
++        let driver = SessionDeliveryDriver(session: session, coordinator: coordinator)
++        let owner = await AuthenticatedTransportRouteOwner(transport: receiver, coordinator: coordinator, driver: driver, incomingEnvelopeSink: { envelope in
++            let result = await inbox.record(envelope)
++            await calls.record(envelope.messageID, result)
++            return result
++        })
++        await owner.setPermitted(true)
++        let codec = DataCodec()
++        func textEnvelope(_ text: String, _ sequence: UInt64) throws -> BeakrNetEnvelope {
++            let message = DataMessage(kind: .message, operation: DataOperation(namespace: "beakr", name: "text-message", version: 1), correlationID: DataCorrelationID(), body: Data(text.utf8))
++            return try codec.makeEnvelope(for: message, networkID: reference.networkID, sessionID: reference.sessionID, sourceNodeID: source, destinationNodeID: destination, sequenceNumber: sequence, createdAt: reference.createdAt, deliveryPolicy: .standard)
+         }
++        let first = try textEnvelope("before", 1), last = try textEnvelope("after", 3)
++        let probe = BeakrNetEnvelope(networkID: reference.networkID, sessionID: reference.sessionID, sourceNodeID: source, destinationNodeID: destination, sequenceNumber: 2, channel: .data, deliveryPolicy: DeliveryPolicy(durability: .ephemeral), payloadType: "application/vnd.example.capability+json", payload: Data("{}".utf8), createdAt: reference.createdAt)
++        try await sender.send(first)
++        let firstAck = try await receive(sender)
++        #expect(try JSONDecoder().decode(DeliveryAcknowledgement.self, from: firstAck.payload).messageID == first.messageID)
++        try await sender.send(probe)
++        try await sender.send(last)
++        let lastAck = try await receive(sender)
++        #expect(try JSONDecoder().decode(DeliveryAcknowledgement.self, from: lastAck.payload).messageID == last.messageID)
++        let observed = await calls.values
++        #expect(observed.map(\.0) == [first.messageID, probe.messageID, last.messageID])
++        #expect(observed.map(\.1) == [true, false, true])
++        #expect(Set(await state.recordedResults().map(\.messageID)) == Set([first.messageID, last.messageID]))
++        let reopened = try await PersistentDataState.open(fileURL: root.appendingPathComponent("inbox.json"))
++        #expect(Set(await reopened.recordedResults().map(\.messageID)) == Set([first.messageID, last.messageID]))
++        #expect(await owner.generation() != nil)
++        #expect(try await session.accept(probe, now: reference.createdAt) == .duplicate)
++        await owner.setPermitted(false)
++        await sender.close()
++        await receiver.close()
+     }
+ 
+     @Test("Bonjour, TLS, authenticated handshake, framing, and path-loss diagnostics")
+@@ -181,6 +236,11 @@
+     }
+ }
+ 
++private actor ProbeCallCollector {
++    private(set) var values: [(MessageID, Bool)] = []
++    func record(_ id: MessageID, _ result: Bool) { values.append((id, result)) }
++}
++
+ enum InvalidClientCredential: CaseIterable, Sendable {
+     case expired, revoked, wrongAuthority
+ 
+@@ -387,12 +447,12 @@
+         } catch { client.cancel(); throw error }
+     }
+ 
+-    func authenticate(_ pair: Connections) async throws -> Transports {
++    func authenticate(_ pair: Connections, reverseRoles: Bool = false) async throws -> Transports {
+         let client = TestCertificateConnection(base: pair.client, certificate: serverCertificate)
+         let server = TestCertificateConnection(base: pair.server, certificate: clientCertificate)
+         async let clientTransport = LANTransport.authenticate(
+             connection: client,
+-            role: .initiator,
++            role: reverseRoles ? .acceptor : .initiator,
+             expectedPeerNodeID: serverIdentity.nodeID,
+             advertisementNonce: nonce,
+             configuration: clientConfiguration,
+@@ -400,7 +460,7 @@
+         )
+         async let serverTransport = LANTransport.authenticate(
+             connection: server,
+-            role: .acceptor,
++            role: reverseRoles ? .initiator : .acceptor,
+             expectedPeerNodeID: clientIdentity.nodeID,
+             advertisementNonce: nonce,
+             configuration: serverConfiguration,

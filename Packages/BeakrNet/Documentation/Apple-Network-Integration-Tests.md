@@ -28,6 +28,14 @@ Run on macOS. The first run may prompt for Local Network access. A denial, disab
 
 The fixture uses the existing development relay PSK configuration for a real TLS channel. It supplies deterministic certificate metadata through the `BonjourConnection` test seam so `LANTransport` verifies credential/key and fingerprint binding. Generating and installing `SecIdentity` fixtures would add keychain and code-signing state to a package test. Production mutual-certificate trust evaluation must additionally be covered by a signed app-hosted test when identity provisioning is implemented.
 
+On November 30, 2026, the focused macOS package test discovered its uniquely
+identified disposable `_beakrtest._tcp` listener, negotiated two logical Data
+channels, exchanged data and verified the receiving Context store after orderly
+reopening. The loopback two-channel and ordinary Bonjour tests also passed.
+This uses fixture grants, identities, PSK TLS and injected certificate metadata;
+it does not exercise the app activation workflow, production mutual TLS or
+Keychain, physical devices, crash recovery or durable remote acknowledgement.
+
 Permission denial is surfaced by the adapters as `permissionDenied`, and connection loss by `LANTransport` as `pathLost`. Permission denial is not forced automatically because Local Network authorization is process-level OS state. Validate it manually by revoking access for the signed test host.
 
 ## CI

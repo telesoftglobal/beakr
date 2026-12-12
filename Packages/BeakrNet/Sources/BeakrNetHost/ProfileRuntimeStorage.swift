@@ -212,6 +212,7 @@ public enum ActiveProfileRuntimeError: Error, Equatable, Sendable {
     case runtimeAlreadyActive(NetworkProfileID)
     case runtimeNotActive
     case checkpointGenerationExhausted
+    case transitionInProgress
 }
 
 /// Serializes profile selection and runtime opening. A profile can only be
@@ -221,24 +222,53 @@ public actor ActiveProfileRuntimeManager {
     public let policy: ProfileRuntimePolicy
     public let dataStateURL: URL?
     private var activeRuntime: ProfileRuntimeRepositories?
+    private var transitionInProgress = false
+    private let beforeStoppedDiagnostic: (@Sendable () async -> Void)?
 
     public init(
         registry: PersistentNetworkProfileRegistry,
         policy: ProfileRuntimePolicy,
-        dataStateURL: URL? = nil
+        dataStateURL: URL? = nil,
+        beforeStoppedDiagnostic: (@Sendable () async -> Void)? = nil
     ) {
         self.registry = registry
         self.policy = policy
         self.dataStateURL = dataStateURL
+        self.beforeStoppedDiagnostic = beforeStoppedDiagnostic
     }
 
     public func start(now: Date = Date()) async throws -> ProfileRuntimeRepositories {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         if let activeRuntime {
             throw ActiveProfileRuntimeError.runtimeAlreadyActive(activeRuntime.profile.id)
         }
         guard let profile = await registry.activeProfile() else {
             throw ActiveProfileRuntimeError.noActiveProfile
         }
+        return try await openRuntime(profile: profile, now: now)
+    }
+
+    /// Opens a registered profile without changing the registry's active selection.
+    public func startRegistered(profileID: NetworkProfileID, expectedNetworkID: NetworkID,
+                                expectedLocalNodeID: NodeID, now: Date = Date()) async throws -> ProfileRuntimeRepositories {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
+        if let activeRuntime {
+            throw ActiveProfileRuntimeError.runtimeAlreadyActive(activeRuntime.profile.id)
+        }
+        guard let profile = await registry.profile(id: profileID) else {
+            throw NetworkProfileRegistryError.unknownProfile(profileID)
+        }
+        guard profile.networkID == expectedNetworkID, profile.localNodeID == expectedLocalNodeID else {
+            throw ProfileRuntimeStorageError.profileMismatch
+        }
+        return try await openRuntime(profile: profile, now: now)
+    }
+
+    private func openRuntime(profile: NetworkProfile, now: Date) async throws -> ProfileRuntimeRepositories {
         let root = try await registry.storageRoot(for: profile.id)
         let runtime = try await ProfileRuntimeStorage.open(
             profile: profile,
@@ -276,17 +306,25 @@ public actor ActiveProfileRuntimeManager {
     }
 
     public func stop(now: Date = Date()) async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         guard let activeRuntime else { throw ActiveProfileRuntimeError.runtimeNotActive }
         try await checkpoint(lifecycle: .stopped, cleanShutdown: true, now: now)
+        if let beforeStoppedDiagnostic { await beforeStoppedDiagnostic() }
         try await activeRuntime.diagnosticJournal.record(.init(
             timestamp: now,
             subsystem: .lifecycle,
             reason: .stopped
         ))
+        await activeRuntime.dataState.retire()
         self.activeRuntime = nil
     }
 
     public func activate(_ profileID: NetworkProfileID) async throws {
+        guard !transitionInProgress else { throw ActiveProfileRuntimeError.transitionInProgress }
+        transitionInProgress = true
+        defer { transitionInProgress = false }
         if let activeRuntime {
             throw ActiveProfileRuntimeError.runtimeAlreadyActive(activeRuntime.profile.id)
         }

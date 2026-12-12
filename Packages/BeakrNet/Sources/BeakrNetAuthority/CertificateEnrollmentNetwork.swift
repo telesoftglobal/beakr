@@ -250,12 +250,14 @@ public actor CertificateEnrollmentNetworkClient: CertificateRenewalRequesting {
             CertificateEnrollmentChallenge.self,
             from: challengeResponse.body
         )
+        let (challengeLifetime, challengeLifetimeOverflow) = challenge.expiresAtMilliseconds
+            .subtractingReportingOverflow(challenge.issuedAtMilliseconds)
         guard challenge.authorityID == credential.claims.issuerID,
               challenge.environment == environment,
               challenge.nonce.count == 32,
               challenge.expiresAtMilliseconds > challenge.issuedAtMilliseconds,
-              challenge.expiresAtMilliseconds - challenge.issuedAtMilliseconds
-                <= Int64(CertificateEnrollmentChallengeService.maximumLifetime * 1_000) else {
+              !challengeLifetimeOverflow,
+              challengeLifetime <= Int64(CertificateEnrollmentChallengeService.maximumLifetime * 1_000) else {
             throw CertificateEnrollmentNetworkError.invalidChallenge
         }
         let request = try CertificateEnrollmentRequest.signed(

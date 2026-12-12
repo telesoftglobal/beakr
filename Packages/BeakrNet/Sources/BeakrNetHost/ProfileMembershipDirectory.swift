@@ -63,7 +63,8 @@ public actor ProfileMembershipDirectory {
         revokedCredentialIDs: Set<UUID>,
         maximumRecords: Int = 1_024,
         maximumSnapshotBytes: Int = 2_097_152,
-        now: @escaping @Sendable () -> Date = Date.init
+        now: @escaping @Sendable () -> Date = Date.init,
+        beforeRestoreActivation: (@Sendable () async -> Void)? = nil
     ) async throws -> ProfileMembershipDirectory {
         precondition(maximumRecords > 0 && maximumSnapshotBytes > 0)
         let directory = ProfileMembershipDirectory(
@@ -87,6 +88,7 @@ public actor ProfileMembershipDirectory {
             guard try Self.encoder().encode(decoded) == data else {
                 throw ProfileMembershipDirectoryError.noncanonicalSnapshot
             }
+            if let beforeRestoreActivation { await beforeRestoreActivation() }
             try await directory.activate(decoded)
         }
         return directory
@@ -111,7 +113,8 @@ public actor ProfileMembershipDirectory {
             trustedAuthorityPublicKey: trustedAuthorityPublicKey,
             revokedCredentialIDs: revokedCredentialIDs,
             maximumRecords: maximumRecords,
-            now: now()
+            now: now(),
+            allowExpiredRecords: true
         )
         let data = try Self.encoder().encode(proposed)
         guard data.count <= maximumSnapshotBytes else {

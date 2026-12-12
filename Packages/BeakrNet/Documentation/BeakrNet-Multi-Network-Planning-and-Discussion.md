@@ -1,5 +1,25 @@
 # BeakrNet — Multi-Network Planning and Discussion
 
+## Concurrent participation discussion — November 20, 2026
+
+Status: proposed direction for design; concurrent messaging is not implemented or authorized by this discussion. R1 supports multiple saved networks, independently hosted authorities, and one selected messaging/presence runtime. Historical statements below about the absence of Network ID describe the earlier baseline, not current source.
+
+The desired extension is simultaneous, isolated participation in multiple networks. An application supervisor would manage an independently owned runtime for each enabled network, with network-scoped identity and trust, discovery and authenticated sessions, messaging queues and storage, permissions, services, lifecycle and diagnostics. This is a candidate architecture: inspect current runtime, identity and storage boundaries before choosing concrete types or changing protocols. One network's failure, refresh or shutdown must not disrupt another, and membership in multiple networks must not authorize cross-network forwarding.
+
+Separate network participation from the network currently viewed or chosen for a new message. The UI can show activity and health for each participating network; composing and displaying a conversation must retain its network context. An explicit per-network participation On/Off control is recommended, but whether enabled networks start automatically and how that preference behaves across launches remains an open product decision.
+
+Design and acceptance work should cover two concurrently participating networks; scoped peers, messages and permissions even when names overlap; independent startup, failure, recovery and trust refresh; switching views without stopping participation; offline queues and restart; bounded resource use; and platform foreground/background execution limits. Existing authenticated transports and package components should be reused where they satisfy these requirements. Independent authority hosting does not establish concurrent messaging or presence.
+
+## Cross-network bridging — November 20, 2026
+
+Status: agreed design direction; a complete bridge contract and implementation remain future work. Cross-network communication is broader than a gateway. A gateway connects Beakr to an external information source or system; a cross-network bridge moves selected information between distinct Beakr networks. One node may provide both services, but membership in multiple networks never by itself authorizes forwarding.
+
+Treat a bridge as an explicit, permissioned service above the individual network boundaries. Scope logical channels to one network initially; any cross-network forwarding requires its own agreement and authorization. Define who on each network may authorize the bridge and its direction, sources, destinations, information classes and permitted transformations. Revocation, policy changes and an unavailable authority require explicit fail-closed behavior and offline rules. Do not infer a reciprocal authorization from a one-way grant.
+
+The detailed contract must preserve or explicitly represent the originating network, original sender and forwarding node; define what can be verified across trust domains and what information may be disclosed; and specify whether the destination receives a copy, filtered result or access to a shared resource. Define addressing and replies, delivery and acknowledgement boundaries, deduplication, loop prevention, retention and offline queues, resource limits, revocation and audit. Authentication on one network does not automatically establish trust or grant privileges on another. Decide conflict and ownership semantics before bridging replicated state.
+
+Candidate validation includes unauthorized and expired grants, one-way and bidirectional policy, loop and duplicate suppression, disconnection/restart, permission withdrawal while queued, provenance preservation, independent network failure and preventing leakage between unrelated networks. This direction does not authorize general mesh, relay federation or implementation.
+
 ## October 30 design guidance
 
 [First-Class Node and Mesh Design Goals](Node-Identity-Routing-and-Relay-Principles-2026-10-30.md) guides future multi-network, authority, and relay design. All devices remain first-class nodes; platform constraints belong in capability and transport adapters. The implementation-status descriptions below reflect the earlier planning baseline and must be checked against current code before implementation.

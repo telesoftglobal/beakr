@@ -5,6 +5,23 @@ import BeakrNetControl
 import BeakrNetData
 import BeakrNetTransfer
 
+/// Resolves a caller once while an admitted transport send may remain in flight.
+private final class ChannelSubmissionCompletion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<Void, any Error>?
+
+    init(_ continuation: CheckedContinuation<Void, any Error>) { self.continuation = continuation }
+
+    func resolve(_ result: Result<Void, any Error>) {
+        let pending = lock.withLock {
+            let value = continuation
+            continuation = nil
+            return value
+        }
+        pending?.resume(with: result)
+    }
+}
+
 public protocol HostDataLifecycleService: Sendable {
     func open() async throws
     func restorePending() async throws
@@ -256,11 +273,17 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
     private let driver: SessionDeliveryDriver
     private let incomingEnvelopeSink: ProfileConnectionRegistry.IncomingEnvelopeSink
     private let deliveryAcknowledgementSink: ProfileConnectionRegistry.DeliveryAcknowledgementSink
+    private let deliveryAcknowledgementCommit: ProfileConnectionRegistry.DeliveryAcknowledgementCommit
     private let peerLifecycleSink: ProfileConnectionRegistry.PeerLifecycleSink
     private let peerNetworkInfoChanged: @Sendable () async -> Void
     private var reportedNetworkInfo: (info: PeerNetworkInfo, receivedAt: Date)?
     private var activeGeneration: UInt64?
     private var receiveTask: Task<Void, Never>?
+    private let capabilityContext: LogicalChannelCapabilityNegotiator.Context?
+    private var capabilityNegotiator: LogicalChannelCapabilityNegotiator?
+    private let logicalChannelState: LogicalDataChannelState?
+    private let logicalChannelDataSink: @Sendable (UUID, Data) async -> Void
+    private var logicalChannelRoute: UUID?
 
     public init(
         transport: any BeakrNetTransport,
@@ -268,8 +291,12 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
         driver: SessionDeliveryDriver,
         incomingEnvelopeSink: @escaping ProfileConnectionRegistry.IncomingEnvelopeSink = { _ in false },
         deliveryAcknowledgementSink: @escaping ProfileConnectionRegistry.DeliveryAcknowledgementSink = { _ in },
+        deliveryAcknowledgementCommit: @escaping ProfileConnectionRegistry.DeliveryAcknowledgementCommit = { _, _ in .notHandled },
         peerLifecycleSink: @escaping ProfileConnectionRegistry.PeerLifecycleSink = { _, _ in },
-        peerNetworkInfoChanged: @escaping @Sendable () async -> Void = {}
+        peerNetworkInfoChanged: @escaping @Sendable () async -> Void = {},
+        capabilitySession: BeakrNetSession? = nil,
+        logicalChannelState: LogicalDataChannelState? = nil,
+        logicalChannelDataSink: @escaping @Sendable (UUID, Data) async -> Void = { _, _ in }
     ) async {
         id = await transport.id
         kind = await transport.kind
@@ -278,8 +305,18 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
         self.driver = driver
         self.incomingEnvelopeSink = incomingEnvelopeSink
         self.deliveryAcknowledgementSink = deliveryAcknowledgementSink
+        self.deliveryAcknowledgementCommit = deliveryAcknowledgementCommit
         self.peerLifecycleSink = peerLifecycleSink
         self.peerNetworkInfoChanged = peerNetworkInfoChanged
+        self.logicalChannelState = logicalChannelState
+        self.logicalChannelDataSink = logicalChannelDataSink
+        if let session = capabilitySession {
+            capabilityContext = await LogicalChannelCapabilityNegotiator.Context(
+                networkID: session.networkID, sessionID: session.id,
+                localNodeID: session.localNodeID, remoteNodeID: session.remoteNodeID)
+        } else {
+            capabilityContext = nil
+        }
     }
 
     public func setPermitted(_ permitted: Bool) async {
@@ -306,8 +343,14 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
             }
             await driver.register(transport, generation: generation)
             activeGeneration = generation
+            let negotiator = capabilityContext.map { LogicalChannelCapabilityNegotiator(transport: transport, context: $0) }
+            capabilityNegotiator = negotiator
+            let channelRoute = UUID()
+            logicalChannelRoute = channelRoute
+            await negotiator?.start()
+            guard activeGeneration == generation else { await negotiator?.close(); return }
             let transportID = id
-            receiveTask = Task { [transport, driver, incomingEnvelopeSink, deliveryAcknowledgementSink, peerLifecycleSink] in
+            receiveTask = Task { [transport, driver, incomingEnvelopeSink, deliveryAcknowledgementSink, deliveryAcknowledgementCommit, peerLifecycleSink] in
                 while !Task.isCancelled, let envelope = await transport.receive() {
                     guard let result = try? await driver.receive(
                         envelope,
@@ -315,16 +358,56 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
                         generation: generation
                     ) else { continue }
 
+                    if negotiator != nil, envelope.payloadType == LogicalChannelCapabilityCodec.payloadType {
+                        if result.acceptance == .accepted || result.acceptance == .duplicate,
+                           self.activeGeneration == generation {
+                            await negotiator?.receive(envelope)
+                        }
+                        continue
+                    }
+
+                    if let state = self.logicalChannelState, envelope.payloadType == LogicalDataChannelCodec.payloadType {
+                        guard result.acceptance == .accepted || result.acceptance == .duplicate,
+                              self.activeGeneration == generation,
+                              let binding = await negotiator?.channelBinding(),
+                              let context = self.capabilityContext,
+                              state.networkID == context.networkID, state.localNodeID == context.localNodeID,
+                              state.peerNodeID == context.remoteNodeID,
+                              let frame = try? LogicalDataChannelCodec().decode(envelope: envelope),
+                              frame.binding == binding else { continue }
+                        do {
+                            try await state.attach(route: channelRoute)
+                            guard self.activeGeneration == generation, self.logicalChannelRoute == channelRoute else {
+                                try? await state.disconnect(route: channelRoute)
+                                continue
+                            }
+                            let message = frame.message
+                            let outcome = try await state.receive(message, network: envelope.networkID,
+                                peer: envelope.sourceNodeID, route: channelRoute)
+                            guard self.activeGeneration == generation, !Task.isCancelled else { continue }
+                            if let data = outcome.data, case .data(let channel, _, _) = message {
+                                await self.logicalChannelDataSink(channel, data)
+                            }
+                            if let response = outcome.response, self.activeGeneration == generation {
+                                try await self.submitChannelWithDeadline(response, state: state, route: channelRoute,
+                                    context: context, generation: generation, binding: binding)
+                            }
+                        } catch { continue }
+                        continue
+                    }
+
                     if envelope.payloadType == DeliveryAcknowledgement.payloadType {
                         guard let acknowledgement = try? JSONDecoder().decode(
                             DeliveryAcknowledgement.self,
                             from: envelope.payload
-                        ), await driver.acknowledge(
-                            acknowledgement,
-                            receivedOn: transportID,
-                            generation: generation
                         ) else { continue }
-                        await deliveryAcknowledgementSink(acknowledgement)
+                        let processed = await driver.acknowledgeAfterCommit(
+                            acknowledgement, outerEnvelope: envelope, acceptance: result.acceptance,
+                            receivedOn: transportID, generation: generation, commit: deliveryAcknowledgementCommit
+                        )
+                        if case .legacyAccepted = processed {
+                            await deliveryAcknowledgementSink(acknowledgement)
+                        }
                         continue
                     }
 
@@ -370,8 +453,19 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
                         try? await transport.send(acknowledgementEnvelope)
                     }
                 }
+                if self.activeGeneration == generation {
+                    await negotiator?.close()
+                    try? await self.logicalChannelState?.disconnect(route: channelRoute)
+                }
             }
         } else if let generation = activeGeneration {
+            activeGeneration = nil
+            let negotiator = capabilityNegotiator
+            capabilityNegotiator = nil
+            let channelRoute = logicalChannelRoute
+            logicalChannelRoute = nil
+            await negotiator?.close()
+            if let channelRoute { try? await logicalChannelState?.disconnect(route: channelRoute) }
             reportedNetworkInfo = nil
             receiveTask?.cancel()
             receiveTask = nil
@@ -381,7 +475,6 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
                 generation: generation,
                 reason: .withdrawn
             )
-            activeGeneration = nil
         }
     }
 
@@ -392,4 +485,155 @@ public actor AuthenticatedTransportRouteOwner: HostManagedRoute {
     }
 
     public func generation() -> UInt64? { activeGeneration }
+
+    public func logicalChannelCapabilityStatus() async -> LogicalChannelCapabilityStatus {
+        guard let generation = activeGeneration, let capabilityNegotiator else { return .inactive }
+        let status = await capabilityNegotiator.status
+        guard activeGeneration == generation, self.capabilityNegotiator === capabilityNegotiator else { return .inactive }
+        return status
+    }
+
+    public func openLogicalDataChannel() async throws -> UUID {
+        let (state, route, generation, context, binding) = try await channelAdmission()
+        let (channel, message) = try await state.open(route: route)
+        guard case .open(_, let request) = message else { throw LogicalDataChannelState.Failure.invalidState }
+        expirePendingChannel(channel, request: request, state: state, route: route, generation: generation)
+        do { try await submitChannelWithDeadline(message, state: state, route: route, context: context, generation: generation, binding: binding) }
+        catch { try? await state.submissionFailed(channel: channel, request: request, route: route); throw error }
+        let status = await state.status(channel: channel)
+        guard status == .opening || status == .open else { throw LogicalDataChannelState.Failure.unavailable }
+        return channel
+    }
+
+    public func sendLogicalData(_ body: Data, channel: UUID) async throws {
+        let (state, route, generation, context, binding) = try await channelAdmission()
+        let message = try await state.send(body, channel: channel, route: route)
+        try await submitChannelWithDeadline(message, state: state, route: route, context: context, generation: generation, binding: binding)
+    }
+
+    public func closeLogicalDataChannel(_ channel: UUID) async throws {
+        let (state, route, generation, context, binding) = try await channelAdmission()
+        let message = try await state.close(channel: channel, route: route)
+        guard case .close(_, let request) = message else { throw LogicalDataChannelState.Failure.invalidState }
+        expirePendingChannel(channel, request: request, state: state, route: route, generation: generation)
+        do { try await submitChannelWithDeadline(message, state: state, route: route, context: context, generation: generation, binding: binding) }
+        catch { try? await state.submissionFailed(channel: channel, request: request, route: route); throw error }
+        let status = await state.status(channel: channel)
+        guard status == .closing || status == .closed else { throw LogicalDataChannelState.Failure.unavailable }
+    }
+
+    public enum ReconciliationSubmission: Equatable, Sendable {
+        case submitted
+        case failed(LogicalDataChannelState.Failure)
+        case unclassifiedFailure
+    }
+
+    /// Attempts each currently suspended channel once on this route. Results are
+    /// local submission outcomes; neither submission nor an empty snapshot is
+    /// evidence that a peer accepted reconciliation. The snapshot may go stale.
+    public func reconcileSuspendedLogicalDataChannels() async throws -> [UUID: ReconciliationSubmission] {
+        let (state, route, generation, _, _) = try await channelAdmission()
+        let channels = await state.suspendedChannels().sorted { $0.uuidString < $1.uuidString }
+        var results: [UUID: ReconciliationSubmission] = [:]
+        for channel in channels {
+            guard activeGeneration == generation, logicalChannelRoute == route else {
+                results[channel] = .failed(.staleRoute)
+                continue
+            }
+            do {
+                try await reconcileLogicalDataChannel(channel)
+                results[channel] = .submitted
+            } catch let failure as LogicalDataChannelState.Failure {
+                results[channel] = .failed(failure)
+            } catch {
+                results[channel] = .unclassifiedFailure
+            }
+        }
+        return results
+    }
+
+    public func reconcileLogicalDataChannel(_ channel: UUID) async throws {
+        let (state, route, generation, context, binding) = try await channelAdmission()
+        let message = try await state.reconcile(channel: channel, route: route)
+        Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard self.activeGeneration == generation, self.logicalChannelRoute == route else { return }
+            try? await state.reconciliationFailed(channel: channel, route: route)
+        }
+        do {
+            try await submitChannelWithDeadline(message, state: state, route: route, context: context, generation: generation, binding: binding)
+        } catch {
+            try? await state.reconciliationFailed(channel: channel, route: route)
+            throw error
+        }
+        let status = await state.status(channel: channel)
+        guard status == .reconciling || status == .open else { throw LogicalDataChannelState.Failure.unavailable }
+    }
+
+    private func channelAdmission() async throws -> (LogicalDataChannelState, UUID, UInt64, LogicalChannelCapabilityNegotiator.Context, Data) {
+        guard let generation = activeGeneration, let route = logicalChannelRoute,
+              let state = logicalChannelState, let context = capabilityContext,
+              state.networkID == context.networkID, state.localNodeID == context.localNodeID,
+              state.peerNodeID == context.remoteNodeID,
+              let negotiator = capabilityNegotiator, let binding = await negotiator.channelBinding(),
+              activeGeneration == generation else { throw LogicalDataChannelState.Failure.unavailable }
+        try await state.attach(route: route)
+        guard activeGeneration == generation, logicalChannelRoute == route else {
+            try? await state.disconnect(route: route)
+            throw LogicalDataChannelState.Failure.staleRoute
+        }
+        return (state, route, generation, context, binding)
+    }
+
+    private func expirePendingChannel(_ channel: UUID, request: UUID, state: LogicalDataChannelState, route: UUID, generation: UInt64) {
+        Task {
+            do { try await Task.sleep(for: .seconds(5)) } catch { return }
+            guard self.activeGeneration == generation, self.logicalChannelRoute == route else { return }
+            try? await state.submissionFailed(channel: channel, request: request, route: route)
+        }
+    }
+
+    private func submitChannelMessage(_ message: LogicalDataChannelMessage,
+                                      state: LogicalDataChannelState, route: UUID,
+                                      context: LogicalChannelCapabilityNegotiator.Context, generation: UInt64, binding: Data) async throws {
+        guard activeGeneration == generation else { throw LogicalDataChannelState.Failure.staleRoute }
+        let envelope = try logicalChannelEnvelope(message, context: context, binding: binding)
+        let token = try await state.admitSubmission(route: route, message: message)
+        do {
+            try await transport.send(envelope)
+            await state.finishSubmission(token)
+        } catch {
+            await state.finishSubmission(token)
+            throw error
+        }
+    }
+
+    /// A timeout bounds the caller's wait, not the lifetime or outcome of an
+    /// already admitted send. The actor's admission limit bounds such sends.
+    private func submitChannelWithDeadline(_ message: LogicalDataChannelMessage,
+                                      state: LogicalDataChannelState, route: UUID,
+                                      context: LogicalChannelCapabilityNegotiator.Context, generation: UInt64, binding: Data) async throws {
+        try await withCheckedThrowingContinuation { continuation in
+            let completion = ChannelSubmissionCompletion(continuation)
+            let deadline = Task {
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                completion.resolve(.failure(LogicalDataChannelState.Failure.submissionUncertain))
+            }
+            Task {
+                defer { deadline.cancel() }
+                do {
+                    try await self.submitChannelMessage(message, state: state, route: route, context: context, generation: generation, binding: binding)
+                    completion.resolve(.success(()))
+                } catch { completion.resolve(.failure(error)) }
+            }
+        }
+    }
+
+    private func logicalChannelEnvelope(_ message: LogicalDataChannelMessage,
+                                        context: LogicalChannelCapabilityNegotiator.Context, binding: Data) throws -> BeakrNetEnvelope {
+        BeakrNetEnvelope(networkID: context.networkID, sessionID: context.sessionID,
+            sourceNodeID: context.localNodeID, destinationNodeID: context.remoteNodeID, sequenceNumber: 0,
+            channel: .data, representation: .full, deliveryPolicy: DeliveryPolicy(durability: .ephemeral),
+            payloadType: LogicalDataChannelCodec.payloadType, payload: try LogicalDataChannelCodec().encode(message, binding: binding))
+    }
 }

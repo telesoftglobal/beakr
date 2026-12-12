@@ -28,6 +28,29 @@ public struct ProfileApplicationRoute: Equatable, Sendable {
     }
 }
 
+/// Explicitly provisioned for one peer; supplying a writer does not grant access.
+public struct LogicalChannelRouteProvision: Sendable {
+    /// Distinguishes renewals that share the same writer.
+    public let id: UUID
+    public let writer: LogicalChannelStoreWriter
+    public let drainResult: @Sendable (LogicalChannelStoreWriter.DrainResult) async -> Void
+
+    public init(writer: LogicalChannelStoreWriter,
+                drainResult: @escaping @Sendable (LogicalChannelStoreWriter.DrainResult) async -> Void = { _ in }) {
+        self.id = UUID()
+        self.writer = writer
+        self.drainResult = drainResult
+    }
+
+    /// Explicit retries use the same result reporting as route notifications.
+    @discardableResult
+    public func drain() async -> LogicalChannelStoreWriter.DrainResult {
+        let result = await writer.drain()
+        await drainResult(result)
+        return result
+    }
+}
+
 /// Owns authenticated connections for one profile. Transports must have
 /// completed their own handshake before admission and must accept revocation
 /// snapshots before becoming visible to route policy.
@@ -36,6 +59,7 @@ public actor ProfileConnectionRegistry {
     /// protocol duplicates) may call this again; handlers must be idempotent.
     public typealias IncomingEnvelopeSink = @Sendable (BeakrNetEnvelope) async -> Bool
     public typealias DeliveryAcknowledgementSink = @Sendable (DeliveryAcknowledgement) async -> Void
+    public typealias DeliveryAcknowledgementCommit = @Sendable (DeliveryAcknowledgement, BeakrNetEnvelope) async -> AcknowledgementCommitDisposition
     public typealias PeerLifecycleSink = @Sendable (NodeID, PeerLifecycleNotice) async -> Void
     /// nil delegates to the durable inbox; false consumes ephemeral traffic without a storage acknowledgement.
     public typealias AuthenticatedApplicationSink = @Sendable (BeakrNetEnvelope, NodeID, ProfileApplicationRoute) async -> Bool?
@@ -55,10 +79,12 @@ public actor ProfileConnectionRegistry {
     private let routePolicy: ProfileRoutePolicyController
     private let incomingEnvelopeSink: IncomingEnvelopeSink
     private let deliveryAcknowledgementSink: DeliveryAcknowledgementSink
+    private let deliveryAcknowledgementCommit: DeliveryAcknowledgementCommit
     private let peerLifecycleSink: PeerLifecycleSink
     private let peerDiagnosticSink: @Sendable (Set<NodeID>) -> Void
     private let authenticatedApplicationSink: AuthenticatedApplicationSink
     private let peerRouteEnded: @Sendable (NodeID, UUID) -> Void
+    private let logicalChannelProvision: LogicalChannelRouteProvision?
     private var peers: [NodeID: PeerContext] = [:]
     private var peerByTransport: [TransportID: NodeID] = [:]
     private var localNetworkInfo: PeerNetworkInfo?
@@ -72,10 +98,12 @@ public actor ProfileConnectionRegistry {
         routePolicy: ProfileRoutePolicyController,
         incomingEnvelopeSink: @escaping IncomingEnvelopeSink = { _ in false },
         deliveryAcknowledgementSink: @escaping DeliveryAcknowledgementSink = { _ in },
+        deliveryAcknowledgementCommit: @escaping DeliveryAcknowledgementCommit = { _, _ in .notHandled },
         peerLifecycleSink: @escaping PeerLifecycleSink = { _, _ in },
         peerDiagnosticSink: @escaping @Sendable (Set<NodeID>) -> Void = { _ in },
         authenticatedApplicationSink: @escaping AuthenticatedApplicationSink = { _, _, _ in nil },
-        peerRouteEnded: @escaping @Sendable (NodeID, UUID) -> Void = { _, _ in }
+        peerRouteEnded: @escaping @Sendable (NodeID, UUID) -> Void = { _, _ in },
+        logicalChannelProvision: LogicalChannelRouteProvision? = nil
     ) {
         self.networkID = networkID
         self.localNodeID = localNodeID
@@ -83,10 +111,12 @@ public actor ProfileConnectionRegistry {
         self.routePolicy = routePolicy
         self.incomingEnvelopeSink = incomingEnvelopeSink
         self.deliveryAcknowledgementSink = deliveryAcknowledgementSink
+        self.deliveryAcknowledgementCommit = deliveryAcknowledgementCommit
         self.peerLifecycleSink = peerLifecycleSink
         self.peerDiagnosticSink = peerDiagnosticSink
         self.authenticatedApplicationSink = authenticatedApplicationSink
         self.peerRouteEnded = peerRouteEnded
+        self.logicalChannelProvision = logicalChannelProvision
     }
 
     /// New handshakes must use the same verified evidence as route admission,
@@ -145,6 +175,11 @@ public actor ProfileConnectionRegistry {
         }
 
         let applicationRoute = ProfileApplicationRoute(id: context.routeID, sessionID: sessionID)
+        let transportKind = await transport.kind
+        let channelState = logicalChannelProvision?.writer.state
+        let matchingProvision = channelState?.networkID == networkID && channelState?.localNodeID == localNodeID
+            && channelState?.peerNodeID == remoteNodeID && transportKind == .local
+            ? logicalChannelProvision : nil
         let owner = await AuthenticatedTransportRouteOwner(
             transport: transport,
             coordinator: context.coordinator,
@@ -156,9 +191,16 @@ public actor ProfileConnectionRegistry {
                 return await incomingEnvelopeSink(envelope)
             },
             deliveryAcknowledgementSink: deliveryAcknowledgementSink,
+            deliveryAcknowledgementCommit: deliveryAcknowledgementCommit,
             peerLifecycleSink: peerLifecycleSink,
             peerNetworkInfoChanged: { [weak self] in
                 await self?.networkInfoChanged(transportID: transportID)
+            },
+            capabilitySession: transportKind == .local ? context.session : nil,
+            logicalChannelState: matchingProvision?.writer.state,
+            logicalChannelDataSink: { _, _ in
+                guard let matchingProvision else { return }
+                _ = await matchingProvision.drain()
             }
         )
         context.owners[transportID] = owner
@@ -227,25 +269,47 @@ public actor ProfileConnectionRegistry {
         peers[peer].map { ProfileApplicationRoute(id: $0.routeID, sessionID: $0.sessionID) }
     }
 
+    /// Returns the provisioned peer's sole active LAN channel route. Multiple
+    /// routes require an explicit selection policy and therefore fail closed.
+    /// A retained owner still performs its own admission and generation checks.
+    public func logicalChannelRoute(for peer: NodeID) async -> AuthenticatedTransportRouteOwner? {
+        guard let state = logicalChannelProvision?.writer.state,
+              state.networkID == networkID, state.localNodeID == localNodeID, state.peerNodeID == peer,
+              let context = peers[peer], context.owners.count == 1,
+              let (transportID, owner) = context.owners.first else { return nil }
+        let status = await owner.logicalChannelCapabilityStatus()
+        guard status != .inactive, let current = peers[peer], current.routeID == context.routeID,
+              current.owners.count == 1, current.owners[transportID] === owner else { return nil }
+        return owner
+    }
+
     public func nextSequenceNumber(for peer: NodeID) -> UInt64 {
         let sequence = nextSequenceByPeer[peer, default: 0]
         nextSequenceByPeer[peer] = sequence &+ 1
         return sequence
     }
 
-    public func submit(_ envelope: BeakrNetEnvelope, expectedRouteID: UUID? = nil) async -> HostDeliveryAttempt {
+    public func submit(_ envelope: BeakrNetEnvelope, expectedRouteID: UUID? = nil,
+                       admission: DeliveryAttemptAdmission? = nil) async -> HostDeliveryAttempt {
+        guard admission?.isAllowed != false else { return .routeUnavailable }
         guard let peer = peers[envelope.destinationNodeID],
               expectedRouteID == nil || peer.routeID == expectedRouteID else { return .routeUnavailable }
         do {
-            switch try await peer.driver.deliver(envelope) {
+            switch try await peer.driver.deliver(envelope, admission: admission) {
             case .sent:
                 return .submitted
-            case .ambiguousFailure, .expired, .routeUnavailable, .staleRouteGeneration:
+            case .ambiguousFailure, .expired, .routeUnavailable, .staleRouteGeneration, .cancelled, .admissionRejected, .attemptRejected:
                 return .routeUnavailable
             }
         } catch {
             return .routeUnavailable
         }
+    }
+
+    public func cancelPendingDelivery(matching envelope: BeakrNetEnvelope) async {
+        guard let peer = peers[envelope.destinationNodeID], peer.sessionID == envelope.sessionID,
+              envelope.networkID == networkID, envelope.sourceNodeID == localNodeID else { return }
+        await peer.driver.cancelPendingDelivery(matching: envelope)
     }
 
     public func notifyPeers(_ notice: PeerLifecycleNotice, now: Date = Date()) async -> Int {

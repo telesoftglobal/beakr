@@ -16,12 +16,18 @@ import AppKit
 @main
 @MainActor
 struct BeakrApp: App {
-    @State private var applicationModel: BeakrApplicationModel
+    @State private var applicationModel: BeakrApplicationModel?
 #if os(macOS)
     @NSApplicationDelegateAdaptor(BeakrApplicationDelegate.self) private var applicationDelegate
 #endif
 
     init() {
+        if BeakrTestHostIsolation.isEnabled {
+            BeakrTestHostIsolation.didSuppressStartup = true
+            NSLog("[BEAKR-TEST-HOST] normal startup suppressed")
+            _applicationModel = State(initialValue: nil)
+            return
+        }
 #if os(macOS)
         NSLog("[APP-OWNERSHIP] pid=%d stage=startup-enter", getpid())
         MacApplicationOwnership.requireOwnership()
@@ -33,6 +39,15 @@ struct BeakrApp: App {
     var body: some Scene {
 #if os(macOS)
         Window("Beakr", id: "main") {
+#if DEBUG
+            if BeakrTestHostIsolation.isChannelUIFixture {
+                ChannelGrantUITestFixture()
+            }
+            if BeakrTestHostIsolation.isChannelModelUIFixture {
+                ChannelGrantModelUITestFixture()
+            }
+#endif
+            if let applicationModel {
             ContentView(
                 model: applicationModel.messageComposer,
                 bootstrap: applicationModel.bootstrap
@@ -47,6 +62,7 @@ struct BeakrApp: App {
                 await applicationModel.start()
                 NSLog("[APP-OWNERSHIP] pid=%d stage=startup-task-complete", getpid())
             }
+            }
         }
         .defaultSize(width: 1_200, height: 760)
         // The placement record below owns restoration, including display identity.
@@ -57,20 +73,58 @@ struct BeakrApp: App {
         }
 
         Settings {
+            if let applicationModel {
             BeakrSettingsView(bootstrap: applicationModel.bootstrap)
                 .background(MacSecondaryWindowPlacement(role: .secondary))
                 .windowResizeBehavior(.enabled)
+            }
         }
         .defaultSize(width: 820, height: 600)
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified)
 #else
         WindowGroup {
+#if DEBUG
+            if BeakrTestHostIsolation.isChannelUIFixture {
+                ChannelGrantUITestFixture()
+            }
+            if BeakrTestHostIsolation.isChannelModelUIFixture {
+                ChannelGrantModelUITestFixture()
+            }
+#endif
+            if let applicationModel {
             ContentView(
                 model: applicationModel.messageComposer,
                 bootstrap: applicationModel.bootstrap
             )
+            }
         }
+#endif
+    }
+}
+
+@MainActor
+enum BeakrTestHostIsolation {
+    static var didSuppressStartup = false
+    static var isEnabled: Bool {
+#if DEBUG
+        ProcessInfo.processInfo.environment["BEAKR_ISOLATED_TEST_HOST"] == "1"
+#else
+        false
+#endif
+    }
+    static var isChannelUIFixture: Bool {
+#if DEBUG
+        isEnabled && ProcessInfo.processInfo.environment["BEAKR_CHANNEL_UI_FIXTURE"] == "1"
+#else
+        false
+#endif
+    }
+    static var isChannelModelUIFixture: Bool {
+#if DEBUG
+        isEnabled && ProcessInfo.processInfo.environment["BEAKR_CHANNEL_MODEL_UI_FIXTURE"] == "1"
+#else
+        false
 #endif
     }
 }
@@ -96,8 +150,14 @@ private final class BeakrApplicationModel {
             inbox: inbox,
             deliveryUpdates: deliveryUpdates,
             statusPermissions: statusPermissions,
-            mailboxMetadataAttachment: { url in
-                composer.attachMailboxMetadata(fileURL: url)
+            mailboxMetadataAttachment: { url, attachmentID in
+                composer.attachMailboxMetadata(fileURL: url, attachmentID: attachmentID)
+            },
+            mailboxInboxAttachment: { token, attachmentID in
+                composer.bindInboxAttachment(token, attachmentID: attachmentID)
+            },
+            mailboxQueueReconciliation: { state, attachmentID in
+                await composer.reconcileQueuedMessages(state: state, attachmentID: attachmentID)
             }
         )
         messageComposer.replaceMessagingService(lanRuntime)
@@ -111,7 +171,7 @@ private final class BeakrApplicationModel {
         await bootstrap.start()
     }
 
-    func terminate() async {
+    func terminate() async -> Bool {
         await bootstrap.applicationWillTerminate()
     }
 }
@@ -325,7 +385,7 @@ private struct MacMainWindowPlacement: NSViewRepresentable {
 
 @MainActor
 private final class BeakrApplicationDelegate: NSObject, NSApplicationDelegate {
-    var terminationHandler: (@MainActor () async -> Void)?
+    var terminationHandler: (@MainActor () async -> Bool)?
     private var terminationIsInProgress = false
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
@@ -342,10 +402,11 @@ private final class BeakrApplicationDelegate: NSObject, NSApplicationDelegate {
         terminationIsInProgress = true
         Task { @MainActor in
             NSLog("[APP-OWNERSHIP] pid=%d stage=shutdown-task-enter", getpid())
-            await terminationHandler()
-            NSLog("[APP-OWNERSHIP] pid=%d stage=shutdown-complete", getpid())
+            let completed = await terminationHandler()
+            terminationIsInProgress = false
+            NSLog("[APP-OWNERSHIP] pid=%d stage=%@", getpid(), completed ? "shutdown-complete" : "shutdown-incomplete")
             NSLog("[APP-OWNERSHIP] pid=%d stage=termination-reply", getpid())
-            sender.reply(toApplicationShouldTerminate: true)
+            sender.reply(toApplicationShouldTerminate: completed)
         }
         return .terminateLater
     }

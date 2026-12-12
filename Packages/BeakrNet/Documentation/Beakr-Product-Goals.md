@@ -2,6 +2,93 @@
 
 _Working product direction, October 24, 2026._
 
+## Standards, research and practical outcomes — December 7, 2026
+
+Beakr is exploratory: seek novel approaches and problems while maintaining a path to a practical, working system. Begin with a concrete need and observed constraints, then examine relevant standards, research and implementations: their assumptions, applicable ideas, and the questions specific to Beakr. A standard may provide useful terminology or mechanisms without requiring adoption of the whole protocol.
+
+Separate what a cited source establishes and its assumptions from proposals for Beakr and behavior demonstrated by the implementation and tests. Explore hypotheses with bounded, disposable fixtures and explicit success and failure criteria before depending on them in a live network. Keep a stable, understandable and recoverable core while investigating future transports, routing and delivery against explicit interfaces. Consult primary standards and papers when useful, explain the tradeoffs, and decide whether an experiment's potential benefit justifies its complexity.
+
+## VM management interface observations — December 7, 2026
+
+UTM, UTM Remote, VMware and VirtualBox are possible design references for Beakr's network configuration and operation, not selected designs or implementation requirements. UTM uses Apple's Virtualization framework for macOS guests on Apple silicon; Oracle describes macOS guest support as experimental. The working UTM installations are useful experience, but do not establish provisioning or identity behavior. See [UTM macOS guest documentation](https://docs.getutm.app/guest-support/macos/), [UTM Remote](https://docs.getutm.app/remote/), and [Oracle's VirtualBox guide](https://docs.oracle.com/en/virtualization/virtualbox/7.2/user/EN-VBOX-7-2-USER.pdf).
+
+Possible interface lessons to explore:
+
+- Provide a recognizable network inventory with names, roles and meaningful current status, with details available separately.
+- Distinguish configuration, such as authority, membership and permissions, from current connectivity and participation.
+- Make clear where an authority runs, which device is being used, and whether authority management is local or remote.
+- Distinguish joining, participating, hosting, renewing access and leaving; make consequential actions and their effects clear.
+- Offer a concise overview, with diagnostics explaining connectivity, authority health and credential validity when needed.
+
+A network can involve multiple people, devices, roles and permissions. The interface should not imply that every participant controls it, or that an offline device means the network has stopped. These are exploratory observations, not claims about current behavior. Review actual screens and map their concepts to Beakr's architecture before proposing UI changes.
+
+## Product direction and future extensibility — November 25, 2026
+
+The continuing goal is to retrieve useful Internet information, such as information about the Ripple public network, preserve it in user-controlled data stores, and share selected information among the person's networked Apple devices. BeakrNet is a permissioned foundation for that goal. The project is exploratory and also a learning experience; the immediate priority remains completing and stabilizing the current implementation before undertaking protocol-selection or package-reorganization work.
+
+The user is interested in a future choice of network communication model when creating a network, with implementations that can be developed and reused as separate packages. Settings or a diagnostic tool might later assist with selection. A diagnostic recommendation should identify its observations and limitations; hardware discovery, a recommendation or installation of a package does not establish identity, trust, authorization or actual reachability. Meshtastic-style radio mesh and standards-compatible Bundle Protocol are examples for future exploration, not implemented or selected profiles. Protocols, routing, delivery behavior, link adapters and external gateways can occupy different layers and need not be mutually exclusive alternatives.
+
+The term **personal network** describes the present interest in a network serving a person and their devices without assuming that devices must always be physically nearby. Whether Beakr will ultimately be described more narrowly as a personal area network or more broadly is open; Internet sources, remote devices and intermittent links remain possible.
+
+### Accessible baseline and optional extended service — December 1, 2026
+
+The user agrees with an exploratory product direction in which everyone can use
+Beakr's features without charge, while a recurring charge might apply to
+extended capacity or services that provide ongoing value or incur ongoing cost.
+The product remains exploratory; this is not an approved pricing schedule,
+entitlement implementation or release commitment.
+
+R1.1 is intended to operate with one or more logical Data channels within a
+network. A single-channel arrangement can use the same R1.1 channel model; a
+separate protocol or an explicit user-facing mode selector is not yet decided.
+Channels within a network are distinct from simultaneous participation in
+multiple networks. A possible baseline is a fully functional network with
+multiple channels, saved configurations for other networks, and the ability to
+switch between them. A possible paid extension is participation in multiple
+networks at once, or optional hosted rendezvous, relay or managed-availability
+services if such services are developed. The number of free concurrent networks,
+trials and other terms remain open, as does whether a concurrency limit is a good
+measure of customer value or cost.
+
+The user values easy reconfiguration and a useful baseline when paid capacity
+is not active. A proposed subscription-expiry experience preserves access to
+the person's data, identities and saved network configurations, explains any
+capacity change, and lets the person choose an active network and switch among
+saved networks. Re-enabling extended capacity should be straightforward.
+Offline operation, temporary uncertainty about entitlement, limits across
+devices and any hosted-service dependencies need explicit, user-respecting
+policies. This is a design goal, not established behavior.
+
+The user clarified that R1.0 backward compatibility is not required for R1.1.
+The November 18 comparison peer is not verified as the accepted R1 build, whose
+recorded source manifest has not been located. Preserve the existing R1
+acceptance and its evidence limitations; this change in release direction does
+not retroactively alter that record.
+
+An eventual App Store subscription would need to follow Apple's applicable
+[App Review Guidelines](https://developer.apple.com/app-store/review/guidelines/)
+and [subscription requirements](https://developer.apple.com/app-store/subscriptions/),
+including ongoing value and availability across the subscriber's devices.
+Payment methods and regional rules require review when an offering is defined.
+
+### Possible future licensing
+
+Commercialization is undecided. The December 1 direction above refines the earlier idea of a no-charge edition for one network instance and paid additional instances or protocol options. These remain questions for future exploration, not approved product restrictions, licensing architecture or authorization to implement one. Open questions include:
+
+- Whether a limit counts networks created, joined, stored, or simultaneously active, and whether joining another person's network should count.
+- Whether an entitlement belongs to a person, device, network or organization, and how it applies across the person's Apple devices.
+- Whether protocol options are included, separately licensed, or unavailable because of hardware or platform capability.
+- What happens to existing networks and the user's stored information when an entitlement changes, expires or is unavailable, including offline use and continued data access.
+- How any future licensing would operate without conflating it with network membership, identity, trust, node capability or permission to exchange particular information.
+
+Keep network identity, installed protocol capability and any future product entitlement conceptually distinct. The present discussion does not select payment infrastructure, a license service, enforcement mechanism or dependency on a commercial service.
+
+## Current development priority — November 20, 2026
+
+The user's immediate goal is a robust, permissioned network foundation; information retrieval, rules, AI and other applications are later goals. Monitoring, administration and gateways can support the network itself. Small application workflows may validate network contracts without changing this priority. The earlier product vision below remains long-term direction, not the current implementation sequence.
+
+Favor work that clarifies or validates identity, trust, addressing, channel semantics, delivery, recovery, interoperability and operational behavior under realistic conditions. See [core priorities and robustness inventory](Next-Milestones.md#cross-cutting-network-robustness--november-20-2026).
+
 ## Product vision
 
 Beakr is a personal information retrieval and analysis system. It gathers information, preserves it in user-controlled data stores, applies rules, and uses AI to help people understand and manage that information across their Apple devices without requiring a web application.
@@ -25,6 +112,12 @@ Most sophisticated information systems eventually direct the person to a website
 Networks are part of Beakr's trusted information fabric, not its primary subject. Once stable, network machinery need not remain prominent on the app root page. The person's information, rules, gateways, analyses, and data stores should become the principal objects.
 
 “Personal Information Retrieval and Analysis system” is an appropriate working description without prematurely defining Beakr as a VPN, messaging client, database, or AI assistant.
+
+## Core personal-network services — November 20, 2026
+
+Concurrent messaging across networks, connection monitoring, remote node administration, service hosting and gateways are potential core capabilities of the personal network, independent of any specific information source. The user raised owner/creator, host, co-host and participant roles, including the need to support people without an always-on Mac. These are design goals and questions, not claims of implementation or authorization to begin work. See [multi-network planning](BeakrNet-Multi-Network-Planning-and-Discussion.md#concurrent-participation-discussion--november-20-2026) and [node and service principles](Node-Identity-Routing-and-Relay-Principles-2026-10-30.md#personal-network-services-discussion--november-20-2026).
+
+A proposed sequence is: define node, membership, authority, service and channel boundaries; design logical channels alongside independently managed concurrent network participation; develop a bounded channel exchange and a service and health view; design permissioned remote inspection before scoped mutation; and use a real source to define one gateway's end-to-end operation. Control, Data and Blackboard are communications foundations independent of those services; application-facing dynamic logical channels remain design and integration work. See the [channel model](Channel-Model.md#channel-kinds-and-dynamic-logical-channels--november-20-2026). Service hosting and co-host continuity should be designed around a concrete need rather than assuming any particular device is always available. The ordering is a recommendation, not an approved schedule or dependency requiring completion of a general service or channel framework first.
 
 ## Exploratory narrow-band mesh direction
 

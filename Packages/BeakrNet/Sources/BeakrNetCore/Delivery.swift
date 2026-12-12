@@ -33,6 +33,7 @@ public struct PendingDelivery: Equatable, Sendable {
 
 public enum PendingDeliveryRemovalReason: String, Codable, Equatable, Sendable {
     case expired
+    case cancelled
 }
 
 public enum SessionDiagnosticEvent: Equatable, Sendable {

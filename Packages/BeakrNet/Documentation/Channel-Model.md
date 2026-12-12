@@ -2,13 +2,49 @@
 
 BeakrNet separates message meaning from delivery constraints and transport mechanics. This lets the same Control message travel over LAN, relay, WatchConnectivity, or Bluetooth Low Energy without becoming a different kind of message.
 
+## One or more channels and multiple networks — December 1, 2026
+
+The agreed product direction is for R1.1 to operate with one or more logical
+Data channels in a network. A single-channel arrangement can use the same
+channel model; whether the interface needs an explicit mode choice is open.
+This is a direction, not a claim of unlimited channels: the current opt-in
+implementation and its test evidence are bounded to two peer-scoped channels.
+
+Multiple channels within one network and simultaneous participation in separate
+networks are independent capabilities. Separate networks have their own
+membership, trust and data boundaries. The current app centers on one selected
+messaging runtime; concurrent network participation is future work. The user
+clarified that R1.0 backward compatibility is not required for R1.1; the
+accepted-R1 build has not been verified against the current implementation,
+and its historical acceptance remains unchanged. See the
+[product goals](Beakr-Product-Goals.md#accessible-baseline-and-optional-extended-service--december-1-2026)
+and [compatibility evidence](R1.1-Compatibility-Design-Proposal.md).
+
+## Channel kinds and dynamic logical channels — November 20, 2026
+
+Status: proposed design direction. Control, Data and Blackboard foundations exist in BeakrNet; application-facing dynamic channel creation and its complete lifecycle are future design and integration work. The earlier text below uses “logical channel” for Control, Data and Blackboard. For this discussion, call those **channel kinds** and reserve **logical channel** for an independently identified, authorized instance within a kind. This terminology does not assert an existing wire format or change existing code.
+
+- **Control** coordinates bounded protocol behavior, including lifecycle, acknowledgements, errors, cancellation and flow control. A Control message does not itself grant authority or override authenticated negotiation.
+- **Data** carries application operations and information; a dynamically allocated logical Data channel could provide a scoped conversation or request stream without creating a new transport or channel kind.
+- **Blackboard** synchronizes shared state with authorization, causal history and explicit conflict behavior, distinct from ordinary messages.
+
+Administration should initially be explored as a separately authorized service and operation namespace, possibly using its own logical Data channels. Consider a new channel kind only if a defined use case requires distinct semantics such as delivery, persistence, ordering or safety. Separate permissions and audit requirements alone do not establish that need.
+
+A channel contract must define creation, discovery, joining, sending and closure permissions; participant changes and withdrawal; identity and network scope; ephemeral versus restart-persistent lifetime; offline, slow-receiver and reconnection behavior; ordering, acknowledgements, retention and resource limits. The agreed initial direction scopes each logical channel to one Network ID. Cross-network information movement would require explicit forwarding policy and authorization; membership in two networks is insufficient.
+
+Cross-network communication is a distinct permissioned bridge service, not an automatic property of a channel or a gateway. The agreed initial direction scopes logical channels to one network; the bridge contract must define authorization on both networks, provenance, forwarding and loop prevention. See [Cross-network bridging](BeakrNet-Multi-Network-Planning-and-Discussion.md#cross-network-bridging--november-20-2026).
+
+Design this contract alongside concurrent network participation and before expanding monitoring and administration. A proposed first vertical slice has two authorized nodes create a bounded Data channel, exchange messages, disconnect, recover under an explicit policy and close it. Validate authorization, network isolation, cleanup, restart behavior and resource bounds. Reuse the existing typed protocols, authentication and storage where appropriate; inspect current contracts before choosing implementation changes. This is not a requirement to finish a general channel framework before all other network improvements, nor approval to implement a new wire protocol.
+
 ## Independent dimensions
+
+The November 25 discussion adds a future possibility of selecting a network communication profile at creation and implementing protocol models in modular packages. A protocol/profile choice, the underlying transport or adapter, and the number and kind of logical channels are separate design dimensions: selecting a different protocol does not by itself establish multi-channel support or interoperability. The immediate work is to complete the current implementation and agree its multi-channel acceptance target before undertaking those future changes. See [completion and future profiles](Next-Milestones.md#completion-first-future-selectable-protocol-profiles--november-25-2026).
 
 A message has several orthogonal properties:
 
 | Dimension | Examples |
 | --- | --- |
-| Logical channel | Control, Data, Blackboard |
+| Channel kind (previously called logical channel) | Control, Data, Blackboard |
 | Delivery policy | Immediate, queued, durable, latest-value-wins, expiring |
 | Representation profile | Full, compact, summary, chunked |
 | Transport capability | Relay, LAN, WatchConnectivity, Bluetooth Low Energy |

@@ -7,6 +7,83 @@ import BeakrNetSecurity
 
 @Suite("Profile trust maintenance")
 struct ProfileTrustMaintenanceTests {
+    @Test("Cancellation and close-and-drain with suspended trust refreshes", arguments: [0, 1, 2, 3])
+    func cancelledRefreshCanPersistAfterCancellation(mode: Int) async throws {
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let revocations = try authority.issueRevocationSnapshot(revocations: [], now: now)
+        let membership = try ProfileMembershipAuthority(privateKeyRepresentation: authority.privateKeyRepresentation)
+            .sign(.init(networkID: network, generation: 1,
+                        generatedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000), records: []))
+        let requester = SuspendedTrustRevocationRequester(snapshot: revocations)
+        let revocationURL = root.appendingPathComponent("revocations.json")
+        let membershipURL = root.appendingPathComponent("membership.json")
+        let directory = try await ProfileMembershipDirectory.open(
+            fileURL: membershipURL, networkID: network, environment: "test",
+            trustedAuthorityPublicKey: authority.publicKeyRepresentation, revokedCredentialIDs: [], now: { now })
+        let distributor = RevocationSnapshotDistributor(trustedAuthorityPublicKey: authority.publicKeyRepresentation,
+                                                        now: { now })
+        let controller = ProfileTrustMaintenanceController(
+            revocationRefresh: RevocationRefreshController(
+                distributor: distributor, requester: requester, store: FileRevocationSnapshotStore(fileURL: revocationURL),
+                policy: try .init(), now: { now }),
+            revocations: distributor, membershipDirectory: directory,
+            membershipRefresh: ProfileMembershipRefreshController(
+                directory: directory, requester: TrustMembershipRequester(snapshot: membership),
+                policy: try .init(), now: { now }))
+        let task = Task {
+            if mode == 3 {
+                await controller.recoverUnknownPeer()
+            } else {
+                _ = await controller.refreshNow(revocationTrigger: mode == 2 ? .manual : .scheduled,
+                                                membershipTrigger: mode == 2 ? .manual : .scheduled)
+            }
+        }
+        await requester.waitUntilSuspended()
+        task.cancel() // Models the maintenance-task cancellation; it does not invoke app stop.
+        #expect(!FileManager.default.fileExists(atPath: revocationURL.path))
+        var drain: Task<Void, Never>?
+        let drainState = TrustDrainTestState()
+        if mode != 0 {
+            await controller.closeAdmissions()
+            let rejected = await controller.refreshNow(revocationTrigger: .manual, membershipTrigger: .manual)
+            guard case .failed(_, _, let reason) = rejected.revocations else {
+                Issue.record("Closed maintenance must reject manual refresh")
+                await requester.resumeFetch()
+                _ = await task.value
+                return
+            }
+            #expect(reason == "Trust maintenance is closed")
+            let rejectedScheduled = await controller.refreshNow(revocationTrigger: .scheduled,
+                                                                 membershipTrigger: .scheduled)
+            guard case .failed = rejectedScheduled.revocations else {
+                Issue.record("Closed maintenance must reject scheduled refresh")
+                await requester.resumeFetch()
+                _ = await task.value
+                return
+            }
+            await controller.recoverUnknownPeer()
+            #expect(await requester.calls == 1)
+            drain = Task {
+                await drainState.markStarted()
+                await controller.closeAndDrain()
+                await drainState.markFinished()
+            }
+            await drainState.waitUntilStarted()
+            await Task.yield()
+            #expect(await !drainState.finished)
+        }
+        await requester.resumeFetch()
+        _ = await task.value
+        await drain?.value
+        if mode != 0 { #expect(await drainState.finished) }
+        #expect(try CredentialFiles.loadRevocationSnapshot(from: revocationURL) == revocations)
+        #expect(FileManager.default.fileExists(atPath: membershipURL.path))
+    }
+
     @Test("Authority removal propagates to member directories and survives reopening")
     func removalPropagatesAndRejectsReentry() async throws {
         let now = Date()
@@ -285,6 +362,47 @@ struct ProfileTrustMaintenanceTests {
         #expect(await requester.calls == (initiallyOffline ? 2 : 1))
     }
 
+}
+
+private actor TrustDrainTestState {
+    private var started = false
+    private var waiter: CheckedContinuation<Void, Never>?
+    private(set) var finished = false
+    func markStarted() { started = true; waiter?.resume(); waiter = nil }
+    func markFinished() { finished = true }
+    func waitUntilStarted() async {
+        if started { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+}
+
+private actor SuspendedTrustRevocationRequester: RevocationSnapshotRequesting {
+    let snapshot: CredentialRevocationSnapshot
+    private var fetchContinuation: CheckedContinuation<Void, Never>?
+    private var startedContinuation: CheckedContinuation<Void, Never>?
+    private var started = false
+    private(set) var calls = 0
+
+    init(snapshot: CredentialRevocationSnapshot) { self.snapshot = snapshot }
+
+    func fetchSnapshot(after generatedAtMilliseconds: Int64?) async throws -> CredentialRevocationSnapshot? {
+        calls += 1
+        started = true
+        startedContinuation?.resume()
+        startedContinuation = nil
+        await withCheckedContinuation { fetchContinuation = $0 }
+        return snapshot
+    }
+
+    func waitUntilSuspended() async {
+        if started { return }
+        await withCheckedContinuation { startedContinuation = $0 }
+    }
+
+    func resumeFetch() {
+        fetchContinuation?.resume()
+        fetchContinuation = nil
+    }
 }
 
 private actor TrustRevocationRequester: RevocationSnapshotRequesting {

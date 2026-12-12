@@ -3,7 +3,7 @@ import BeakrNetAuthority
 import BeakrNetCore
 import BeakrNetSecurity
 
-public enum AuthorityKeyRotationInstallationPhase: String, Codable, Sendable {
+public enum AuthorityKeyRotationInstallationPhase: String, Codable, Equatable, Sendable {
     case prepared
     case keyActivated
     case metadataCommitted
@@ -27,6 +27,11 @@ public enum AuthorityKeyRotationRecoveryAction: Equatable, Sendable {
     case none
     case activateStagedPrivateKey(replacementAuthorityID: AuthorityID)
     case commitMetadata(replacementAuthorityID: AuthorityID)
+}
+
+public enum AuthorityKeyRotationInspection: Equatable, Sendable {
+    case noPendingTransaction
+    case pending(AuthorityKeyRotationInstallationPhase)
 }
 
 /// Crash-safe metadata half of authority-key replacement. Private-key custody stages
@@ -132,6 +137,22 @@ public enum AuthorityKeyRotationInstaller {
             try commitMetadata(bundleURL: bundleURL, record: record)
             return .none
         }
+    }
+
+    /// Inspects a local authority bundle without activating keys or promoting metadata.
+    /// Callers must coordinate writers across inspection and subsequent use.
+    public static func inspect(bundleURL: URL) throws -> AuthorityKeyRotationInspection {
+        // A missing or malformed bundle must not be mistaken for an idle rotation.
+        _ = try NetworkBootstrap.loadManifest(from: bundleURL)
+        let data: Data
+        do {
+            data = try Data(contentsOf: transactionURL(bundleURL))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return .noPendingTransaction
+        }
+        let record = try JSONDecoder().decode(AuthorityKeyRotationInstallationRecord.self, from: data)
+        try validate(record, bundleURL: bundleURL)
+        return .pending(record.phase)
     }
 
     private static func commitMetadata(

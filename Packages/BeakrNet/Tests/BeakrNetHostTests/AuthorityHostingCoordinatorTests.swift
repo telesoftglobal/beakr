@@ -117,6 +117,27 @@ struct AuthorityHostingCoordinatorTests {
         #expect(await fixture.stopCount == 1)
     }
 
+    @Test("A captured authority handle can finish work after coordinator stop")
+    func capturedHandleWorkOutlivesStop() async throws {
+        let profile = try profile()
+        let handle = CapturedAuthorityFixture()
+        let manager = AuthorityHostingCoordinator<CapturedAuthorityFixture>(
+            start: { _ in handle },
+            stop: { await $0.stop() }
+        )
+        let captured = try await manager.start(profile: profile)
+        let work = Task { await captured.mutateAfterPause() }
+        await handle.entered.wait()
+        try await manager.stop(profile: profile)
+        #expect(await manager.state(for: profile.id) == .stopped)
+        #expect(await handle.stopped)
+        #expect(await handle.mutations == 0)
+        await handle.release.open()
+        await work.value
+        #expect(await handle.mutations == 1)
+        await manager.shutdown()
+    }
+
     @Test("Pending transitions and authority entries have explicit capacity limits")
     func capacity() async throws {
         let a = try profile()
@@ -170,6 +191,22 @@ private actor TestGate {
         waiters.removeAll()
         for waiter in pending { waiter.resume() }
     }
+}
+
+// Characterizes the hosting coordinator's contract; this is not the embedded server.
+private actor CapturedAuthorityFixture {
+    let entered = TestGate()
+    let release = TestGate()
+    private(set) var stopped = false
+    private(set) var mutations = 0
+
+    func mutateAfterPause() async {
+        await entered.open()
+        await release.wait()
+        mutations += 1
+    }
+
+    func stop() { stopped = true }
 }
 
 private actor AuthorityFixture {

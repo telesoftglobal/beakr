@@ -6,6 +6,12 @@ R1 is complete and accepted within its documented scope as of November 7, 2026. 
 
 The existing networking foundations and the integrated Beakr application have different scopes. Several package capabilities already exist even where their application-facing workflows remain deferred. Preserve those foundations rather than treating this register as a request for a rewrite.
 
+## November 20 design discussion
+
+Concurrent messaging, monitoring, remote administration, owner/creator and service roles, and gateways were discussed as related personal-network foundations. See the [concurrent participation proposal](BeakrNet-Multi-Network-Planning-and-Discussion.md#concurrent-participation-discussion--november-20-2026) and [node and service discussion](Node-Identity-Routing-and-Relay-Principles-2026-10-30.md#personal-network-services-discussion--november-20-2026). These refine the future work below without reopening R1 or establishing an implementation schedule. The proposed per-network participation control and the meaning of co-host remain open decisions.
+
+The subsequent initial workspace review recommends a traceable code, contract and test inventory beginning with identity, runtime ownership and network isolation, then channel and delivery boundaries. See the [review and proposed inventory](Next-Milestones.md#initial-workspace-review-and-proposed-inventory--november-20-2026). This is an initial assessment, not a completed inventory or authorization for implementation or live tests; the accepted R1 evidence limitations below remain unchanged.
+
 ## Larger architecture and implementation work
 
 All entries below remain future design/integration work at the scope described. Existing components are noted to prevent overstating what is missing.

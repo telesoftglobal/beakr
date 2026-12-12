@@ -29,10 +29,27 @@ public actor ProfileTrustMaintenanceController {
     private var peerRecoveryTask: Task<Void, Never>?
     private var nextPeerRecovery = ContinuousClock.now
     private var peerRecoveryDelay: Duration = .seconds(2)
+    private var admissionsClosed = false
+    private var activeRefreshes = 0
+    private var drainWaiters: [CheckedContinuation<Void, Never>] = []
+
+    /// Permanently closes this instance to new refreshes; existing refreshes may finish.
+    public func closeAdmissions() { admissionsClosed = true }
+
+    public func isAcceptingRefreshes() -> Bool { !admissionsClosed }
+
+    /// Waits for admitted refreshes, including suspended requests, to finish.
+    /// Direct use of the underlying stores or refresh controllers is not covered.
+    public func closeAndDrain() async {
+        admissionsClosed = true
+        guard activeRefreshes > 0 else { return }
+        await withCheckedContinuation { drainWaiters.append($0) }
+    }
 
     /// Unknown peers are hints to fetch signed state, never evidence of membership.
     /// Coalesce concurrent misses and bound authority traffic even for hostile hints.
     public func recoverUnknownPeer() async {
+        guard !admissionsClosed else { return }
         if let peerRecoveryTask {
             await peerRecoveryTask.value
             return
@@ -81,6 +98,22 @@ public actor ProfileTrustMaintenanceController {
         revocationTrigger: RevocationRefreshTrigger,
         membershipTrigger: ProfileMembershipRefreshTrigger
     ) async -> ProfileTrustMaintenanceReport {
+        guard !admissionsClosed else {
+            let now = Date()
+            return ProfileTrustMaintenanceReport(
+                revocations: .failed(nextAttemptAt: now, failureCount: 0, reason: "Trust maintenance is closed"),
+                membership: .failed(nextAttemptAt: now, failureCount: 0, reason: "Trust maintenance is closed"),
+                revokedCredentialCount: 0)
+        }
+        activeRefreshes += 1
+        defer {
+            activeRefreshes -= 1
+            if activeRefreshes == 0 {
+                let waiters = drainWaiters
+                drainWaiters.removeAll()
+                for waiter in waiters { waiter.resume() }
+            }
+        }
         let revocationOutcome = await revocationRefresh.refreshNow(trigger: revocationTrigger)
         let revokedIDs = await revocations.latestSnapshot()?.claims.revocations.reduce(into: Set<UUID>()) {
             $0.insert($1.credentialID)

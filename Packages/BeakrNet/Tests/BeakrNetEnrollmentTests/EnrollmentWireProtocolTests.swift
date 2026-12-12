@@ -140,6 +140,53 @@ struct EnrollmentWireProtocolTests {
         }
     }
 
+    @Test("An expired member record does not invalidate a current joining credential")
+    func approvalWithExpiredMember() throws {
+        let fixture = try WireFixture()
+        let oldIdentity = NodeIdentity()
+        let oldCredential = try fixture.authority.issue(
+            nodeID: oldIdentity.nodeID,
+            nodePublicKey: oldIdentity.publicKeyRepresentation,
+            networkID: fixture.networkID,
+            environment: "test",
+            validity: 60,
+            serviceScopes: ["lan.connect"],
+            now: fixture.now.addingTimeInterval(-120)
+        )
+        let claims = fixture.approval.membership.claims
+        let membership = try ProfileMembershipAuthority(
+            privateKeyRepresentation: fixture.authority.privateKeyRepresentation
+        ).sign(ProfileMembershipClaims(
+            networkID: claims.networkID,
+            networkDisplayName: claims.networkDisplayName,
+            generation: claims.generation,
+            generatedAtMilliseconds: claims.generatedAtMilliseconds,
+            records: claims.records + [ProfileMembershipRecord(
+                credential: oldCredential,
+                certificatePublicKey: oldIdentity.publicKeyRepresentation,
+                sessionID: SessionID()
+            )]
+        ))
+        let approval = try EnrollmentWireSigner.approval(
+            request: fixture.request,
+            credential: fixture.approval.credential,
+            membership: membership,
+            revocations: fixture.approval.revocations,
+            authority: fixture.authority,
+            issuedAt: fixture.now
+        )
+        try EnrollmentWireVerifier.verifyApproval(
+            approval, for: fixture.request, now: fixture.now, allowedClockSkew: 0
+        )
+        #expect(throws: EnrollmentWireError.invalidCredential) {
+            try EnrollmentWireVerifier.verifyApproval(
+                approval, for: fixture.request,
+                now: fixture.now.addingTimeInterval(31 * 24 * 60 * 60),
+                allowedClockSkew: 0
+            )
+        }
+    }
+
     @Test("Oversized and noncanonical payloads fail before use")
     func boundedCanonicalCodec() throws {
         let fixture = try WireFixture()

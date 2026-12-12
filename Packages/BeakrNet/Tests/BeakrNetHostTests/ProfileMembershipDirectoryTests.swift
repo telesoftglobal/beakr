@@ -89,6 +89,16 @@ struct ProfileMembershipDirectoryTests {
         }
         #expect(await directory.connectionSessionID(localNodeID: low, peerNodeID: high) == nil)
         #expect(await directory.connectionSessionID(localNodeID: high, peerNodeID: low) == nil)
+        if invalidity == "expired" {
+            let reopened = try await ProfileMembershipDirectory.open(
+                fileURL: root.appendingPathComponent("membership.json"), networkID: network,
+                environment: "test", trustedAuthorityPublicKey: authority.publicKeyRepresentation,
+                revokedCredentialIDs: [], now: { clock.now() }
+            )
+            #expect(await reopened.resolve(certificatePublicKey: identities[invalidIndex].publicKeyRepresentation) == nil)
+            #expect(await reopened.resolve(certificatePublicKey: identities[1 - invalidIndex].publicKeyRepresentation) != nil)
+            #expect(await reopened.connectionSessionID(localNodeID: low, peerNodeID: high) == nil)
+        }
     }
 
     @Test("Signed membership persists, resolves stable sessions, and obeys revocation")
