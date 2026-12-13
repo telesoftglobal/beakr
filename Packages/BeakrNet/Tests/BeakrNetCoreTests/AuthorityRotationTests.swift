@@ -68,6 +68,33 @@ struct AuthorityRotationTests {
         }
     }
 
+    @Test("Extreme rotation timestamps fail closed without overflow")
+    func extremeTimestampOverlap() throws {
+        let old = CredentialAuthority()
+        let valid = try old.issueRotationStatement(
+            nextAuthorityPublicKey: CredentialAuthority().publicKeyRepresentation,
+            generation: 1, environment: "production", overlapDuration: 3_600, now: now
+        )
+        let extreme = AuthorityRotationStatement(
+            generation: valid.generation,
+            environment: valid.environment,
+            previousAuthorityID: valid.previousAuthorityID,
+            nextAuthorityID: valid.nextAuthorityID,
+            nextAuthorityPublicKey: valid.nextAuthorityPublicKey,
+            issuedAtMilliseconds: .min,
+            overlapEndsAtMilliseconds: .max,
+            previousAuthoritySignature: valid.previousAuthoritySignature
+        )
+        #expect(throws: AuthorityRotationError.invalidStatement) {
+            try AuthorityRotationVerifier.verify(
+                extreme,
+                trustedPreviousAuthorityPublicKey: old.publicKeyRepresentation,
+                environment: "production",
+                now: now
+            )
+        }
+    }
+
     @Test("Another authority cannot introduce a replacement")
     func wrongSigner() throws {
         let trusted = CredentialAuthority()

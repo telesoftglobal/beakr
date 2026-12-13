@@ -113,8 +113,9 @@ public enum AuthorityRotationVerifier {
               )) != nil else {
             throw AuthorityRotationError.invalidNextAuthority
         }
-        let overlap = statement.overlapEndsAtMilliseconds - statement.issuedAtMilliseconds
-        guard statement.generation > 0,
+        let (overlap, overflow) = statement.overlapEndsAtMilliseconds
+            .subtractingReportingOverflow(statement.issuedAtMilliseconds)
+        guard !overflow, statement.generation > 0,
               overlap > 0,
               overlap <= Int64(maximumOverlapDuration * 1_000) else {
             throw AuthorityRotationError.invalidStatement
