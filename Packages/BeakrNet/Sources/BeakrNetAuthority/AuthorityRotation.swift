@@ -167,6 +167,24 @@ public struct AuthorityTrustState: Codable, Equatable, Sendable {
         self.previousAuthorityRetiresAtMilliseconds = previousAuthorityRetiresAtMilliseconds
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case generation, environment, currentAuthorityPublicKey
+        case previousAuthorityPublicKey, previousAuthorityRetiresAtMilliseconds
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            generation: values.decode(UInt64.self, forKey: .generation),
+            environment: values.decode(String.self, forKey: .environment),
+            currentAuthorityPublicKey: values.decode(Data.self, forKey: .currentAuthorityPublicKey),
+            previousAuthorityPublicKey: values.decodeIfPresent(Data.self, forKey: .previousAuthorityPublicKey),
+            previousAuthorityRetiresAtMilliseconds: values.decodeIfPresent(
+                Int64.self, forKey: .previousAuthorityRetiresAtMilliseconds
+            )
+        )
+    }
+
     public func applying(
         _ statement: AuthorityRotationStatement,
         now: Date = Date(),

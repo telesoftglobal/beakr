@@ -207,6 +207,35 @@ struct AuthorityRotationTests {
         #expect(try JSONDecoder().decode(AuthorityTrustState.self, from: encoded) == state2)
     }
 
+    @Test("Decoded trust state enforces the same invariants as construction")
+    func decodedStateValidation() throws {
+        let authority = CredentialAuthority()
+        let valid = try AuthorityTrustState(
+            environment: "production",
+            currentAuthorityPublicKey: authority.publicKeyRepresentation
+        )
+        let encoded = try JSONEncoder().encode(valid)
+        let original = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+
+        var invalidEnvironment = original
+        invalidEnvironment["environment"] = ""
+        var invalidKey = original
+        invalidKey["currentAuthorityPublicKey"] = Data("invalid".utf8).base64EncodedString()
+        var incompletePrevious = original
+        incompletePrevious["previousAuthorityPublicKey"] = authority.publicKeyRepresentation.base64EncodedString()
+        var invalidPrevious = original
+        invalidPrevious["previousAuthorityPublicKey"] = Data("invalid".utf8).base64EncodedString()
+        invalidPrevious["previousAuthorityRetiresAtMilliseconds"] = 1
+
+        for object in [invalidEnvironment, invalidKey, incompletePrevious, invalidPrevious] {
+            let data = try JSONSerialization.data(withJSONObject: object)
+            #expect(throws: AuthorityRotationError.invalidTrustState) {
+                try JSONDecoder().decode(AuthorityTrustState.self, from: data)
+            }
+        }
+        #expect(try JSONDecoder().decode(AuthorityTrustState.self, from: encoded) == valid)
+    }
+
     @Test("Credentials from both authorities verify only during the overlap")
     func credentialOverlap() throws {
         let old = CredentialAuthority()
