@@ -134,8 +134,9 @@ public enum AuthorityRecoveryVerifier {
               )) != nil else {
             throw AuthorityRecoveryError.invalidReplacementAuthority
         }
-        let validity = package.expiresAtMilliseconds - package.issuedAtMilliseconds
-        guard package.targetGeneration > 0,
+        let (validity, overflow) = package.expiresAtMilliseconds
+            .subtractingReportingOverflow(package.issuedAtMilliseconds)
+        guard !overflow, package.targetGeneration > 0,
               validity > 0,
               validity <= Int64(maximumValidity * 1_000) else {
             throw AuthorityRecoveryError.invalidPackage

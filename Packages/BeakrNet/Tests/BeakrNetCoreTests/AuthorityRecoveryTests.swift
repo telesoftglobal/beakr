@@ -54,6 +54,35 @@ struct AuthorityRecoveryTests {
         }
     }
 
+    @Test("Extreme recovery package timestamps fail closed without overflow")
+    func extremeTimestampValidity() throws {
+        let recovery = AuthorityRecoverySigner()
+        let valid = try recovery.issueRecoveryPackage(
+            replacementAuthorityPublicKey: CredentialAuthority().publicKeyRepresentation,
+            targetGeneration: 2,
+            environment: "production",
+            now: now
+        )
+        let extreme = AuthorityRecoveryPackage(
+            targetGeneration: valid.targetGeneration,
+            environment: valid.environment,
+            recoveryKeyID: valid.recoveryKeyID,
+            replacementAuthorityID: valid.replacementAuthorityID,
+            replacementAuthorityPublicKey: valid.replacementAuthorityPublicKey,
+            issuedAtMilliseconds: .min,
+            expiresAtMilliseconds: .max,
+            recoverySignature: valid.recoverySignature
+        )
+        #expect(throws: AuthorityRecoveryError.invalidPackage) {
+            try AuthorityRecoveryVerifier.verify(
+                extreme,
+                trustedRecoveryPublicKey: recovery.publicKeyRepresentation,
+                environment: "production",
+                now: now
+            )
+        }
+    }
+
     @Test("Expired and future recovery packages fail closed")
     func timeBounds() throws {
         let recovery = AuthorityRecoverySigner()
