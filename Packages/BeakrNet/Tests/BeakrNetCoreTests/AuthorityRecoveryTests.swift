@@ -34,6 +34,36 @@ struct AuthorityRecoveryTests {
         #expect(recovered.publicKey(for: stale.authorityID, at: now) == nil)
     }
 
+    @Test("A recovery package is not bound to a particular trust state")
+    func recoveryPackageIsNotNetworkBound() throws {
+        let recovery = AuthorityRecoverySigner()
+        let replacement = CredentialAuthority()
+        let first = try AuthorityTrustState(
+            generation: 1, environment: "production",
+            currentAuthorityPublicKey: CredentialAuthority().publicKeyRepresentation
+        )
+        let second = try AuthorityTrustState(
+            generation: 1, environment: "production",
+            currentAuthorityPublicKey: CredentialAuthority().publicKeyRepresentation
+        )
+        let package = try recovery.issueRecoveryPackage(
+            replacementAuthorityPublicKey: replacement.publicKeyRepresentation,
+            targetGeneration: 2, environment: "production", now: now
+        )
+
+        // Characterization: both callers supply the same trusted recovery key.
+        // The package has no network or original-authority binding.
+        let firstResult = try first.recovering(
+            with: package, trustedRecoveryPublicKey: recovery.publicKeyRepresentation, now: now
+        )
+        let secondResult = try second.recovering(
+            with: package, trustedRecoveryPublicKey: recovery.publicKeyRepresentation, now: now
+        )
+        #expect(first.currentAuthorityPublicKey != second.currentAuthorityPublicKey)
+        #expect(firstResult.currentAuthorityPublicKey == replacement.publicKeyRepresentation)
+        #expect(secondResult.currentAuthorityPublicKey == replacement.publicKeyRepresentation)
+    }
+
     @Test("A recovery package from an unpinned key is rejected")
     func wrongRecoveryKey() throws {
         let trusted = AuthorityRecoverySigner()

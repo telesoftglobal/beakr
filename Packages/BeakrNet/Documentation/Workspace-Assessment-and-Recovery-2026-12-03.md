@@ -19,6 +19,10 @@ A workspace copy was created at `/private/tmp/beakr-workspace-backup-20261203-tW
 | Concurrent participation and future protocols | A standalone participation controller and designs exist. App messaging and presence still center on one selected network; concurrent participation, bridging and later protocol profiles are future work. |
 | Workspace | The working tree contains extensive staged, unstaged and untracked work. Preserve all of it. `git diff --check HEAD` reported a trailing blank line at the end of `R1.1-Compatibility-Design-Proposal.md`. |
 
+## Recovery package characterization — December 12, 2026
+
+The `recoveryPackageIsNotNetworkBound` disposable test passed: two independently created trust states with the same environment and generation both accept the same recovery package when their callers supply the same trusted recovery key. The signed package does not identify a network or the prior authority. This demonstrates a conditional cross-state replay risk if a recovery key is trusted for more than one applicable state; it does not establish that such a key is configured for XYZ. A versioned network-bound recovery contract and independently trusted rollback baseline remain design work. No live network, existing identity or Keychain item was used.
+
 ## Recovery-point inventory
 
 Source inspection, without accessing secret values or modifying live data:
