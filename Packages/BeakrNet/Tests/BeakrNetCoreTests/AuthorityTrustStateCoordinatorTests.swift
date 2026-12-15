@@ -1113,6 +1113,82 @@ struct AuthorityTrustStateCoordinatorTests {
         }
     }
 
+    @Test("File-backed identity staging survives modeled interruptions")
+    func fileBackedIdentityUpdateModel() throws {
+        enum Failure: Error { case invalidRecord }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let oldAuthority = CredentialAuthority()
+        let newAuthority = CredentialAuthority()
+        let network = NetworkID()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let old = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: oldAuthority, networkID: network, environment: "test"))
+        let new = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: newAuthority, networkID: network, environment: "test"))
+        let oldDigest = Data(SHA256.hash(data: old))
+        let newDigest = Data(SHA256.hash(data: new))
+        let transition = try ExperimentalIdentityTransition.issue(authority: oldAuthority, claims: .init(
+            version: 1, operationID: UUID(), networkID: network, environment: "test",
+            oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 1
+        ))
+        let currentURL = root.appendingPathComponent("identity.json")
+        let stagedURL = root.appendingPathComponent("identity.pending")
+        let transitionURL = root.appendingPathComponent("transition.json")
+
+        // Baseline state is simulated independently in memory. Atomic writes here
+        // do not prove power-loss durability or atomic baseline persistence.
+        func restart(pending: Bool, finalized: Bool) throws -> Data {
+            let current = try Data(contentsOf: currentURL)
+            let digest = Data(SHA256.hash(data: current))
+            if finalized {
+                guard digest == newDigest else { throw Failure.invalidRecord }
+                return current
+            }
+            if !pending {
+                guard digest == oldDigest else { throw Failure.invalidRecord }
+                return current
+            }
+            let savedTransition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: Data(contentsOf: transitionURL))
+            try savedTransition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                       environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+            guard savedTransition.claims.newDigest == newDigest else { throw Failure.invalidRecord }
+            if digest == newDigest { return current }
+            guard digest == oldDigest else { throw Failure.invalidRecord }
+            let staged = try Data(contentsOf: stagedURL)
+            guard Data(SHA256.hash(data: staged)) == newDigest else { throw Failure.invalidRecord }
+            let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: staged)
+            try identity.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test")
+            try staged.write(to: currentURL, options: .atomic)
+            return staged
+        }
+
+        try old.write(to: currentURL, options: .atomic)
+        #expect(try restart(pending: false, finalized: false) == old)
+        try new.write(to: stagedURL, options: .atomic)
+        try encoder.encode(transition).write(to: transitionURL, options: .atomic)
+        #expect(try restart(pending: false, finalized: false) == old)
+        #expect(try restart(pending: true, finalized: false) == new)
+        #expect(try restart(pending: true, finalized: false) == new)
+        #expect(try restart(pending: false, finalized: true) == new)
+        try old.write(to: currentURL, options: .atomic)
+        #expect(throws: Failure.self) { try restart(pending: false, finalized: true) }
+        try FileManager.default.removeItem(at: transitionURL)
+        #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
+        #expect(try Data(contentsOf: currentURL) == old)
+        try encoder.encode(transition).write(to: transitionURL, options: .atomic)
+        try FileManager.default.removeItem(at: stagedURL)
+        #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
+        #expect(try Data(contentsOf: currentURL) == old)
+        try Data("corrupt".utf8).write(to: stagedURL, options: .atomic)
+        #expect(throws: Failure.self) { try restart(pending: true, finalized: false) }
+        #expect(try Data(contentsOf: currentURL) == old)
+        try new.write(to: stagedURL, options: .atomic)
+        try Data("corrupt".utf8).write(to: transitionURL, options: .atomic)
+        #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
+        #expect(try Data(contentsOf: currentURL) == old)
+    }
+
     @Test("Pending identity update resumes only with the expected replacement")
     func pendingIdentityUpdateRecoveryModel() throws {
         enum Failure: Error { case missingReplacement, unexpectedReplacement }
