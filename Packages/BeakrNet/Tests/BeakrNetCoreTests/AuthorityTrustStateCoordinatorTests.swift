@@ -1169,6 +1169,22 @@ struct AuthorityTrustStateCoordinatorTests {
         try Data("corrupt".utf8).write(to: transitionURL, options: .atomic)
         #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
         #expect(try Data(contentsOf: currentURL) == old)
+        // Even an authorized digest must not make malformed promoted bytes a valid identity.
+        let malformed = Data("not-an-identity".utf8)
+        let malformedDigest = Data(SHA256.hash(data: malformed))
+        let malformedTransition = try ExperimentalIdentityTransition.issue(authority: oldAuthority, claims: .init(
+            version: 1, operationID: UUID(), networkID: network, environment: "test",
+            oldDigest: oldDigest, newDigest: malformedDigest, oldGeneration: 0, newGeneration: 1))
+        try malformed.write(to: currentURL, options: .atomic)
+        try encoder.encode(malformedTransition).write(to: transitionURL, options: .atomic)
+        #expect(throws: (any Error).self) {
+            try ExperimentalIdentityFiles.recover(directory: root,
+                baseline: .pending(old: oldDigest, new: malformedDigest),
+                oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                networkID: network, environment: "test", generation: 0)
+        }
+        #expect(try Data(contentsOf: currentURL) == malformed)
+        try old.write(to: currentURL, options: .atomic)
 
         #if os(macOS)
         // A separate process stages fixture bytes and signals after both writes.
@@ -1242,6 +1258,12 @@ struct AuthorityTrustStateCoordinatorTests {
                 reader.waitUntilExit()
                 #expect(reader.terminationStatus == (mode == "stage" ? 0 : 1))
                 #expect(try Data(contentsOf: currentURL) == (mode == "stage" ? new : old))
+                if mode == "stage" {
+                    let retry = try launch("recover")
+                    retry.waitUntilExit()
+                    #expect(retry.terminationStatus == 0)
+                    #expect(try Data(contentsOf: currentURL) == new)
+                }
             }
         }
         #endif

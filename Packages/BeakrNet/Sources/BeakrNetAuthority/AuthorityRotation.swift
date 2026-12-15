@@ -109,7 +109,11 @@ enum ExperimentalIdentityFiles {
             try transition.verify(expectedKey: oldKey, networkID: networkID, environment: environment,
                                   oldDigest: old, oldGeneration: generation)
             guard transition.claims.newDigest == new else { throw Failure.invalidRecord }
-            if digest == new { return current }
+            if digest == new {
+                let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: current)
+                try identity.verify(expectedKey: newKey, networkID: networkID, environment: environment)
+                return current
+            }
             guard digest == old else { throw Failure.invalidRecord }
             let staged = try Data(contentsOf: directory.appendingPathComponent("identity.pending"))
             guard Data(SHA256.hash(data: staged)) == new else { throw Failure.invalidRecord }
