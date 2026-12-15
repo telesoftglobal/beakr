@@ -1397,6 +1397,42 @@ struct AuthorityTrustStateCoordinatorTests {
         try replacement.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test")
     }
 
+    @Test("Baseline enrollment requires an explicit new authority and independent witness")
+    func baselineEnrollmentLifecycleModel() throws {
+        enum Failure: Error { case missingBaseline, mismatch, notNew }
+        struct Baseline: Equatable { let digest: Data; let generation: UInt64 }
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let first = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: authority, networkID: network, environment: "test"))
+        let replacement = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: CredentialAuthority(), networkID: network, environment: "test"))
+        let initial = Baseline(digest: Data(SHA256.hash(data: first)), generation: 0)
+        let latest = Baseline(digest: Data(SHA256.hash(data: replacement)), generation: 1)
+
+        // The witness is supplied by the fixture; this does not implement a
+        // durable, authenticated, independently administered witness.
+        func admit(record: Data, local: Baseline?, witness: Baseline?, explicitlyNew: Bool) throws -> Baseline {
+            guard let local else {
+                guard explicitlyNew, witness == nil else { throw Failure.missingBaseline }
+                return Baseline(digest: Data(SHA256.hash(data: record)), generation: 0)
+            }
+            guard !explicitlyNew else { throw Failure.notNew }
+            guard let witness else { throw Failure.missingBaseline }
+            guard local == witness, Data(SHA256.hash(data: record)) == local.digest else { throw Failure.mismatch }
+            return local
+        }
+
+        #expect(try admit(record: first, local: nil, witness: nil, explicitlyNew: true) == initial)
+        #expect(throws: Failure.self) { try admit(record: first, local: nil, witness: nil, explicitlyNew: false) }
+        #expect(throws: Failure.self) { try admit(record: first, local: nil, witness: latest, explicitlyNew: true) }
+        #expect(throws: Failure.self) { try admit(record: first, local: initial, witness: initial, explicitlyNew: true) }
+        #expect(try admit(record: replacement, local: latest, witness: latest, explicitlyNew: false) == latest)
+        #expect(throws: Failure.self) { try admit(record: first, local: initial, witness: latest, explicitlyNew: false) }
+        // If all independent evidence rolls back together, freshness is unknowable.
+        #expect(try admit(record: first, local: initial, witness: initial, explicitlyNew: false) == initial)
+    }
+
     @Test("Identity baseline gates disposable ledger restart")
     func identityBaselineGatesRestart() async throws {
         enum FixtureError: Error { case missingBaseline, changedRecord }
