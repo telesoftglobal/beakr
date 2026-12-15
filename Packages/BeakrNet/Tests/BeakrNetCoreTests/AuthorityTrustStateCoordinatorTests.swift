@@ -1193,6 +1193,17 @@ struct AuthorityTrustStateCoordinatorTests {
         }
         #expect(try Data(contentsOf: currentURL) == malformed)
         try old.write(to: currentURL, options: .atomic)
+        let wrongSigner = CredentialAuthority()
+        let wrongTransition = try ExperimentalIdentityTransition.issue(authority: wrongSigner, claims: .init(
+            version: 1, operationID: UUID(), networkID: network, environment: "test",
+            oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 1))
+        try ExperimentalIdentityFiles.stage(identity: new, transition: wrongTransition, directory: root)
+        #expect(throws: (any Error).self) {
+            try ExperimentalIdentityFiles.recover(directory: root, baseline: .pending(old: oldDigest, new: newDigest),
+                oldKey: wrongSigner.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                networkID: network, environment: "test", generation: 0)
+        }
+        #expect(try Data(contentsOf: currentURL) == old)
 
         #if os(macOS)
         // A separate process stages fixture bytes and signals after both writes.

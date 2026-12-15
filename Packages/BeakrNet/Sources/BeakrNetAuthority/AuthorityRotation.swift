@@ -122,6 +122,8 @@ enum ExperimentalIdentityFiles {
                 return current
             }
             guard digest == old else { throw Failure.invalidRecord }
+            let currentIdentity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: current)
+            try currentIdentity.verify(expectedKey: oldKey, networkID: networkID, environment: environment)
             let staged = try Data(contentsOf: directory.appendingPathComponent("identity.pending"))
             guard Data(SHA256.hash(data: staged)) == new else { throw Failure.invalidRecord }
             let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: staged)
