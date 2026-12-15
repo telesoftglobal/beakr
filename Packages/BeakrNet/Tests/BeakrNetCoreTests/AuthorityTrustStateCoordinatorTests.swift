@@ -1388,6 +1388,34 @@ struct AuthorityTrustStateCoordinatorTests {
             let afterConflict = try witnessProcess("witness-admit", input: afterRivalURL)
             afterConflict.waitUntilExit()
             #expect(afterConflict.terminationStatus == 1)
+            let pendingStateURL = afterRoot.appendingPathComponent("witness.json")
+            let pendingBytes = try Data(contentsOf: pendingStateURL)
+            let invalidFinalize = try witnessProcess("witness-finalize", input: afterRivalURL)
+            invalidFinalize.waitUntilExit()
+            #expect(invalidFinalize.terminationStatus == 1)
+            #expect(try Data(contentsOf: pendingStateURL) == pendingBytes)
+            let finalizer = try witnessProcess("witness-finalize", input: afterURL)
+            finalizer.waitUntilExit()
+            #expect(finalizer.terminationStatus == 0)
+            let finalizationRetry = try witnessProcess("witness-finalize", input: afterURL)
+            finalizationRetry.waitUntilExit()
+            #expect(finalizationRetry.terminationStatus == 0)
+            let oldTransitionRetry = try witnessProcess("witness-admit", input: afterURL)
+            oldTransitionRetry.waitUntilExit()
+            #expect(oldTransitionRetry.terminationStatus == 1)
+            let nextTransition = try ExperimentalIdentityTransition.issue(authority: newAuthority, claims: .init(
+                version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: newDigest,
+                newDigest: Data(SHA256.hash(data: Data("next".utf8))), oldGeneration: 1, newGeneration: 2))
+            let nextInput = ExperimentalIdentityProcessFixture.Input(
+                directory: afterRoot, identity: new, transition: try encoder.encode(nextTransition),
+                oldDigest: newDigest, newDigest: nextTransition.claims.newDigest,
+                oldKey: newAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                networkID: network, environment: "test", generation: 1)
+            let nextURL = root.appendingPathComponent("witness-next.json")
+            try encoder.encode(nextInput).write(to: nextURL)
+            let nextClient = try witnessProcess("witness-admit", input: nextURL)
+            nextClient.waitUntilExit()
+            #expect(nextClient.terminationStatus == 0)
         }
         #endif
     }

@@ -24,6 +24,8 @@ do {
         try ExperimentalIdentityProcessFixture.initializeWitness(input)
     case "witness-admit":
         try ExperimentalIdentityProcessFixture.admitWitness(input)
+    case "witness-finalize":
+        try ExperimentalIdentityProcessFixture.finalizeWitness(input)
     case "witness-before":
         try ExperimentalIdentityProcessFixture.admitWitness(input, beforeWrite: {
             try Data().write(to: ready)

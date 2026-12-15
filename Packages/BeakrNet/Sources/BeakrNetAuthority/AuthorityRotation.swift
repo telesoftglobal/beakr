@@ -216,13 +216,16 @@ package enum ExperimentalIdentityProcessFixture {
     }
 
     private struct WitnessState: Codable {
-        let oldDigest: Data
-        let generation: UInt64
-        let authorityKey: Data
+        var oldDigest: Data
+        var generation: UInt64
+        var authorityKey: Data
         let networkID: NetworkID
         let environment: String
         var operationID: UUID?
         var successorDigest: Data?
+        var lastOperationID: UUID?
+        var lastDigest: Data?
+        var lastKey: Data?
     }
 
     /// Disposable local model; the caller creates an empty, private directory.
@@ -254,6 +257,34 @@ package enum ExperimentalIdentityProcessFixture {
         try beforeWrite()
         try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
         try afterWrite()
+    }
+
+    package static func finalizeWitness(_ input: Input) throws {
+        let lease = try AuthorityLedgerLease(lockURL: input.directory.appendingPathComponent("witness.lock"))
+        defer { withExtendedLifetime(lease) {} }
+        let stateURL = input.directory.appendingPathComponent("witness.json")
+        var state = try JSONDecoder().decode(WitnessState.self, from: Data(contentsOf: stateURL))
+        let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
+        let operation = transition.claims.operationID
+        let digest = Data(SHA256.hash(data: input.identity))
+        if state.operationID == nil, state.lastOperationID == operation,
+           state.lastDigest == digest, state.lastKey == input.newKey { return }
+        guard state.operationID == operation, state.successorDigest == digest else {
+            throw ExperimentalIdentityWitness.Failure.conflict
+        }
+        let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: input.identity)
+        try identity.verify(expectedKey: input.newKey, networkID: state.networkID, environment: state.environment)
+        let (next, overflow) = state.generation.addingReportingOverflow(1)
+        guard !overflow else { throw ExperimentalIdentityWitness.Failure.conflict }
+        state.oldDigest = digest
+        state.generation = next
+        state.authorityKey = input.newKey
+        state.operationID = nil
+        state.successorDigest = nil
+        state.lastOperationID = operation
+        state.lastDigest = digest
+        state.lastKey = input.newKey
+        try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
     }
 }
 
