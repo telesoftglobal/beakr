@@ -421,7 +421,23 @@ package enum ExperimentalIdentityProcessFixture {
             try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0)")
             return
         }
-        guard mode == "admit" else { throw Failure.invalidInput }
+        guard mode == "admit" || mode == "replace-enrollment" else { throw Failure.invalidInput }
+        try execute("BEGIN IMMEDIATE")
+        var committed = false
+        defer { if !committed { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+        if mode == "replace-enrollment" {
+            // Test-only mutation to exercise concurrent enrollment changes.
+            let enrollment = TransactionEnrollment(witnessID: request.claims.witnessID, networkID: input.networkID,
+                environment: input.environment, authorityKey: input.oldKey,
+                baselineDigest: input.oldDigest, baselineGeneration: input.generation)
+            let encoded = try JSONEncoder().encode(enrollment).base64EncodedString()
+            try execute("UPDATE enrollment SET value='\(encoded)'")
+            try beforeCommit()
+            try execute("COMMIT")
+            committed = true
+            try afterCommit()
+            return
+        }
         guard let enrollmentData = Data(base64Encoded: try textValue("SELECT value FROM enrollment LIMIT 1")) else { throw Failure.invalidInput }
         let enrollment = try JSONDecoder().decode(TransactionEnrollment.self, from: enrollmentData)
         try request.verify(expectedKey: enrollment.authorityKey, witnessID: enrollment.witnessID,
@@ -429,9 +445,6 @@ package enum ExperimentalIdentityProcessFixture {
         try transition.verify(expectedKey: enrollment.authorityKey, networkID: enrollment.networkID,
                               environment: enrollment.environment, oldDigest: enrollment.baselineDigest,
                               oldGeneration: enrollment.baselineGeneration)
-        try execute("BEGIN IMMEDIATE")
-        var committed = false
-        defer { if !committed { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
         try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND used=0")
         guard sqlite3_changes(database) == 1 else { throw Failure.conflict }
         let count = try scalar("SELECT COUNT(*) FROM pending")

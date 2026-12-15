@@ -42,6 +42,11 @@ do {
         try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "issue")
     case "transaction-admit":
         try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "admit")
+    case "transaction-replace-enrollment":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "replace-enrollment", beforeCommit: {
+            try Data().write(to: ready)
+            Thread.sleep(forTimeInterval: 0.5)
+        })
     case "transaction-before":
         try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "admit", beforeCommit: {
             try Data().write(to: ready)

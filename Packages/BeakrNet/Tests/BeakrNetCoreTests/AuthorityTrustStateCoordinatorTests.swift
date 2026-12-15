@@ -1493,6 +1493,48 @@ struct AuthorityTrustStateCoordinatorTests {
             racer1.waitUntilExit()
             racer2.waitUntilExit()
             #expect((racer1.terminationStatus == 0) != (racer2.terminationStatus == 0))
+
+            // The enrollment writer holds the transaction while an admission
+            // starts. The admission must verify against the committed new key.
+            let contextRoot = root.appendingPathComponent("transaction-context", isDirectory: true)
+            try FileManager.default.createDirectory(at: contextRoot, withIntermediateDirectories: true)
+            let contextChallenge = UUID()
+            func contextInput(_ signer: CredentialAuthority) throws -> URL {
+                let candidate = try ExperimentalIdentityTransition.issue(authority: signer, claims: .init(
+                    version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: oldDigest,
+                    newDigest: newDigest, oldGeneration: 0, newGeneration: 1))
+                let requestEncoder = JSONEncoder()
+                requestEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                let request = try ExperimentalWitnessRequest.issue(authority: signer, claims: .init(
+                    version: 1, witnessID: transactionWitnessID, networkID: network, environment: "test",
+                    challenge: contextChallenge, operationID: candidate.claims.operationID,
+                    transitionDigest: Data(SHA256.hash(data: try requestEncoder.encode(candidate)))))
+                let input = ExperimentalIdentityProcessFixture.Input(
+                    directory: contextRoot, identity: try encoder.encode(request), transition: try encoder.encode(candidate),
+                    oldDigest: oldDigest, newDigest: newDigest, oldKey: signer.publicKeyRepresentation,
+                    newKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test", generation: 0)
+                let url = root.appendingPathComponent("context-\(UUID().uuidString).json")
+                try encoder.encode(input).write(to: url)
+                return url
+            }
+            let staleContext = try contextInput(oldAuthority)
+            let newContext = try contextInput(newAuthority)
+            #expect(try runTransaction("transaction-init", staleContext) == 0)
+            #expect(try runTransaction("transaction-issue", staleContext) == 0)
+            try? FileManager.default.removeItem(at: readyURL)
+            let enrollmentWriter = try witnessProcess("transaction-replace-enrollment", input: newContext)
+            defer { if enrollmentWriter.isRunning { enrollmentWriter.terminate(); enrollmentWriter.waitUntilExit() } }
+            let contextDeadline = Date().addingTimeInterval(5)
+            while !FileManager.default.fileExists(atPath: readyURL.path), enrollmentWriter.isRunning, Date() < contextDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            guard FileManager.default.fileExists(atPath: readyURL.path), enrollmentWriter.isRunning else { throw Failure.invalidRecord }
+            let staleClient = try witnessProcess("transaction-admit", input: staleContext)
+            enrollmentWriter.waitUntilExit()
+            staleClient.waitUntilExit()
+            #expect(enrollmentWriter.terminationStatus == 0)
+            #expect(staleClient.terminationStatus == 1)
+            #expect(try runTransaction("transaction-admit", newContext) == 0)
         }
         #endif
     }
