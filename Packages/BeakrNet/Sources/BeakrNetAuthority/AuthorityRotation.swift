@@ -100,8 +100,15 @@ enum ExperimentalIdentityFiles {
         let current = try Data(contentsOf: currentURL)
         let digest = Data(SHA256.hash(data: current))
         switch baseline {
-        case .current(let expected), .finalized(let expected):
+        case .current(let expected):
             guard digest == expected else { throw Failure.invalidRecord }
+            let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: current)
+            try identity.verify(expectedKey: oldKey, networkID: networkID, environment: environment)
+            return current
+        case .finalized(let expected):
+            guard digest == expected else { throw Failure.invalidRecord }
+            let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: current)
+            try identity.verify(expectedKey: newKey, networkID: networkID, environment: environment)
             return current
         case .pending(let old, let new):
             let bytes = try Data(contentsOf: directory.appendingPathComponent("transition.json"))

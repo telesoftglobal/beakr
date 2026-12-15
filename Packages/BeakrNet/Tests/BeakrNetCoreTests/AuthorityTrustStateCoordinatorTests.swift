@@ -1184,6 +1184,14 @@ struct AuthorityTrustStateCoordinatorTests {
                 networkID: network, environment: "test", generation: 0)
         }
         #expect(try Data(contentsOf: currentURL) == malformed)
+        for baseline in [ExperimentalIdentityFiles.Baseline.current(malformedDigest), .finalized(malformedDigest)] {
+            #expect(throws: (any Error).self) {
+                try ExperimentalIdentityFiles.recover(directory: root, baseline: baseline,
+                    oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                    networkID: network, environment: "test", generation: 0)
+            }
+        }
+        #expect(try Data(contentsOf: currentURL) == malformed)
         try old.write(to: currentURL, options: .atomic)
 
         #if os(macOS)
