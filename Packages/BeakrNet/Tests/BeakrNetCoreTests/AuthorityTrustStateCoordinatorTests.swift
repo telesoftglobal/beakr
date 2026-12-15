@@ -1421,7 +1421,7 @@ struct AuthorityTrustStateCoordinatorTests {
             try FileManager.default.createDirectory(at: transactionRoot, withIntermediateDirectories: true)
             let transactionWitnessID = UUID()
             func transactionInput(_ challenge: UUID, _ candidate: ExperimentalIdentityTransition,
-                                  signer: CredentialAuthority? = nil) throws -> URL {
+                                  signer: CredentialAuthority? = nil, now: Int64 = 0, expires: Int64 = 1_000) throws -> URL {
                 let transitionEncoder = JSONEncoder()
                 transitionEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
                 let request = try ExperimentalWitnessRequest.issue(authority: signer ?? oldAuthority, claims: .init(
@@ -1432,7 +1432,8 @@ struct AuthorityTrustStateCoordinatorTests {
                     directory: transactionRoot, identity: try encoder.encode(request),
                     transition: try encoder.encode(candidate), oldDigest: oldDigest, newDigest: candidate.claims.newDigest,
                     oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
-                    networkID: network, environment: "test", generation: 0)
+                    networkID: network, environment: "test", generation: 0,
+                    nowMilliseconds: now, expiresAtMilliseconds: expires)
                 let url = root.appendingPathComponent("transaction-\(UUID().uuidString).json")
                 try encoder.encode(input).write(to: url)
                 return url
@@ -1486,6 +1487,16 @@ struct AuthorityTrustStateCoordinatorTests {
             #expect(try runTransaction("transaction-issue", validTransitionInput) == 0)
             #expect(try runTransaction("transaction-admit", forgedTransitionInput) == 1)
             #expect(try runTransaction("transaction-admit", validTransitionInput) == 0)
+            let expiryChallenge = UUID()
+            let issueExpiry = try transactionInput(expiryChallenge, transition, now: 0, expires: 1_000)
+            let atExpiry = try transactionInput(expiryChallenge, transition, now: 1_000, expires: 1_000)
+            let beforeExpiry = try transactionInput(expiryChallenge, transition, now: 999, expires: 1_000)
+            #expect(try runTransaction("transaction-issue", issueExpiry) == 0)
+            #expect(try runTransaction("transaction-admit", atExpiry) == 1)
+            // This synthetic clock is caller controlled: an unused challenge
+            // can become usable again if the clock is rolled back.
+            #expect(try runTransaction("transaction-admit", beforeExpiry) == 0)
+            #expect(try runTransaction("transaction-admit", issueExpiry) == 1)
             let raceInput = try transactionInput(UUID(), transition)
             #expect(try runTransaction("transaction-issue", raceInput) == 0)
             let racer1 = try witnessProcess("transaction-admit", input: raceInput)

@@ -273,12 +273,16 @@ package enum ExperimentalIdentityProcessFixture {
         package let networkID: NetworkID
         package let environment: String
         package let generation: UInt64
+        package let nowMilliseconds: Int64
+        package let expiresAtMilliseconds: Int64
 
         package init(directory: URL, identity: Data, transition: Data, oldDigest: Data, newDigest: Data,
-                     oldKey: Data, newKey: Data, networkID: NetworkID, environment: String, generation: UInt64) {
+                     oldKey: Data, newKey: Data, networkID: NetworkID, environment: String, generation: UInt64,
+                     nowMilliseconds: Int64 = 0, expiresAtMilliseconds: Int64 = 1_000) {
             self.directory = directory; self.identity = identity; self.transition = transition
             self.oldDigest = oldDigest; self.newDigest = newDigest; self.oldKey = oldKey; self.newKey = newKey
             self.networkID = networkID; self.environment = environment; self.generation = generation
+            self.nowMilliseconds = nowMilliseconds; self.expiresAtMilliseconds = expiresAtMilliseconds
         }
     }
 
@@ -414,11 +418,12 @@ package enum ExperimentalIdentityProcessFixture {
                 environment: input.environment, authorityKey: input.oldKey,
                 baselineDigest: input.oldDigest, baselineGeneration: input.generation)
             let encoded = try JSONEncoder().encode(enrollment).base64EncodedString()
-            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); INSERT INTO enrollment VALUES ('\(encoded)')")
+            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL, expires INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); INSERT INTO enrollment VALUES ('\(encoded)')")
             return
         }
         if mode == "issue" {
-            try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0)")
+            guard input.expiresAtMilliseconds > input.nowMilliseconds else { throw Failure.invalidInput }
+            try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0, \(input.expiresAtMilliseconds))")
             return
         }
         guard mode == "admit" || mode == "replace-enrollment" else { throw Failure.invalidInput }
@@ -445,7 +450,7 @@ package enum ExperimentalIdentityProcessFixture {
         try transition.verify(expectedKey: enrollment.authorityKey, networkID: enrollment.networkID,
                               environment: enrollment.environment, oldDigest: enrollment.baselineDigest,
                               oldGeneration: enrollment.baselineGeneration)
-        try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND used=0")
+        try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND used=0 AND expires > \(input.nowMilliseconds)")
         guard sqlite3_changes(database) == 1 else { throw Failure.conflict }
         let count = try scalar("SELECT COUNT(*) FROM pending")
         if count == 0 {
