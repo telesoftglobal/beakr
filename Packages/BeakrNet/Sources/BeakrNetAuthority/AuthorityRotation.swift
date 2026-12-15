@@ -383,7 +383,7 @@ package enum ExperimentalIdentityProcessFixture {
     package static func challengeTransaction(_ input: Input, mode: String,
                                              beforeCommit: () throws -> Void = {},
                                              afterCommit: () throws -> Void = {}) throws {
-        enum Failure: Error { case database, invalidInput, conflict }
+        enum Failure: Error { case database, invalidInput, conflict, expired }
         let request = try JSONDecoder().decode(ExperimentalWitnessRequest.self, from: input.identity)
         let challenge = request.claims.challenge
         let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
@@ -450,6 +450,12 @@ package enum ExperimentalIdentityProcessFixture {
         try transition.verify(expectedKey: enrollment.authorityKey, networkID: enrollment.networkID,
                               environment: enrollment.environment, oldDigest: enrollment.baselineDigest,
                               oldGeneration: enrollment.baselineGeneration)
+        try execute("UPDATE challenges SET used=2 WHERE id='\(challengeID)' AND used=0 AND expires <= \(input.nowMilliseconds)")
+        if sqlite3_changes(database) == 1 {
+            try execute("COMMIT")
+            committed = true
+            throw Failure.expired
+        }
         try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND used=0 AND expires > \(input.nowMilliseconds)")
         guard sqlite3_changes(database) == 1 else { throw Failure.conflict }
         let count = try scalar("SELECT COUNT(*) FROM pending")

@@ -1493,10 +1493,16 @@ struct AuthorityTrustStateCoordinatorTests {
             let beforeExpiry = try transactionInput(expiryChallenge, transition, now: 999, expires: 1_000)
             #expect(try runTransaction("transaction-issue", issueExpiry) == 0)
             #expect(try runTransaction("transaction-admit", atExpiry) == 1)
-            // This synthetic clock is caller controlled: an unused challenge
-            // can become usable again if the clock is rolled back.
-            #expect(try runTransaction("transaction-admit", beforeExpiry) == 0)
+            // Once expiry has been observed, a fresh process cannot revive it
+            // merely by supplying an earlier synthetic time.
+            #expect(try runTransaction("transaction-admit", beforeExpiry) == 1)
             #expect(try runTransaction("transaction-admit", issueExpiry) == 1)
+            let usableChallenge = UUID()
+            let usableIssue = try transactionInput(usableChallenge, transition, now: 0, expires: 1_000)
+            let usableBeforeExpiry = try transactionInput(usableChallenge, transition, now: 999, expires: 1_000)
+            #expect(try runTransaction("transaction-issue", usableIssue) == 0)
+            #expect(try runTransaction("transaction-admit", usableBeforeExpiry) == 0)
+            #expect(try runTransaction("transaction-admit", usableIssue) == 1)
             let raceInput = try transactionInput(UUID(), transition)
             #expect(try runTransaction("transaction-issue", raceInput) == 0)
             let racer1 = try witnessProcess("transaction-admit", input: raceInput)
