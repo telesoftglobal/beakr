@@ -2,6 +2,22 @@ import Darwin
 import Foundation
 import BeakrNetCore
 
+/// Candidate location for a single exploratory authority. The root must be
+/// shared by every cooperating writer and protected from replacement.
+struct AuthorityOwnershipLocation: Sendable {
+    let authoritiesRoot: URL
+    let profileID: NetworkProfileID
+
+    var bundleURL: URL {
+        authoritiesRoot.standardizedFileURL.resolvingSymlinksInPath()
+            .appendingPathComponent(profileID.rawValue.uuidString.lowercased(), isDirectory: true)
+    }
+
+    var lockURL: URL {
+        AuthorityLedgerLease.lockURL(authoritiesRoot: authoritiesRoot, profileID: profileID)
+    }
+}
+
 /// Prototype advisory lease for cooperating authority writers. Not connected to
 /// production authority startup. Older binaries cannot be excluded by this lock.
 final class AuthorityLedgerLease: Sendable {

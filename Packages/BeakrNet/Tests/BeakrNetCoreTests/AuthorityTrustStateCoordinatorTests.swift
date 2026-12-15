@@ -902,14 +902,15 @@ struct AuthorityTrustStateCoordinatorTests {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let ledger = root.appendingPathComponent("trust.json")
-        let lock = root.appendingPathComponent("authority.lock")
+        let profile = NetworkProfileID()
+        let lock = AuthorityLedgerLease.lockURL(authoritiesRoot: root, profileID: profile)
         let authority = CredentialAuthority()
         let network = NetworkID()
 
         func attemptChild() throws -> Int32 {
             let child = Process()
             child.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
-            child.arguments = ["-e", "open(my $f, '+<', $ARGV[0]) or exit 3; flock($f, 6) or exit 2; exit 0;", lock.path]
+            child.arguments = ["-e", "my $path = $ARGV[0] . '/.authority-' . lc($ARGV[1]) . '.owner.lock'; open(my $f, '+<', $path) or exit 3; flock($f, 6) or exit 2; exit 0;", root.path, profile.rawValue.uuidString]
             try child.run()
             child.waitUntilExit()
             return child.terminationStatus
@@ -995,9 +996,10 @@ struct AuthorityTrustStateCoordinatorTests {
     func externalLeaseSurvivesBundleMove() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         let profile = NetworkProfileID()
-        let bundle = root.appendingPathComponent(profile.rawValue.uuidString.lowercased())
+        let location = AuthorityOwnershipLocation(authoritiesRoot: root, profileID: profile)
+        let bundle = location.bundleURL
         let moved = root.appendingPathComponent("moved")
-        let lock = AuthorityLedgerLease.lockURL(authoritiesRoot: root, profileID: profile)
+        let lock = location.lockURL
         try FileManager.default.createDirectory(at: bundle, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let owner = try AuthorityLedgerLease(lockURL: lock)
@@ -1008,6 +1010,48 @@ struct AuthorityTrustStateCoordinatorTests {
         _ = withExtendedLifetime((owner, other)) {
             #expect(throws: AuthorityLedgerLease.Failure.alreadyOwned) {
                 _ = try AuthorityLedgerLease(lockURL: AuthorityLedgerLease.lockURL(authoritiesRoot: root, profileID: profile))
+            }
+        }
+    }
+
+    @Test("Authority location resolves an existing root alias to the same owner")
+    func authorityLocationResolvesRootAlias() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = parent.appendingPathComponent("authorities", isDirectory: true)
+        let alias = parent.appendingPathComponent("alias", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+        try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
+
+        let profile = NetworkProfileID()
+        let direct = AuthorityOwnershipLocation(authoritiesRoot: root, profileID: profile)
+        let throughAlias = AuthorityOwnershipLocation(authoritiesRoot: alias, profileID: profile)
+        #expect(direct.bundleURL == throughAlias.bundleURL)
+        #expect(direct.lockURL == throughAlias.lockURL)
+        let owner = try AuthorityLedgerLease(lockURL: direct.lockURL)
+        _ = withExtendedLifetime(owner) {
+            #expect(throws: AuthorityLedgerLease.Failure.alreadyOwned) {
+                _ = try AuthorityLedgerLease(lockURL: throughAlias.lockURL)
+            }
+        }
+    }
+
+    @Test("Replacing the authorities root permits another lease")
+    func authorityLocationRootReplacementCharacterization() throws {
+        let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let root = parent.appendingPathComponent("authorities", isDirectory: true)
+        let displaced = parent.appendingPathComponent("displaced", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: parent) }
+
+        let location = AuthorityOwnershipLocation(authoritiesRoot: root, profileID: NetworkProfileID())
+        let original = try AuthorityLedgerLease(lockURL: location.lockURL)
+        try FileManager.default.moveItem(at: root, to: displaced)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let replacement = try AuthorityLedgerLease(lockURL: location.lockURL)
+        _ = withExtendedLifetime((original, replacement)) {
+            #expect(throws: AuthorityLedgerLease.Failure.alreadyOwned) {
+                _ = try AuthorityLedgerLease(lockURL: location.lockURL)
             }
         }
     }
