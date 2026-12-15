@@ -1036,6 +1036,34 @@ struct AuthorityTrustStateCoordinatorTests {
         }
     }
 
+    @Test("Authority location excludes a second coordinator until release")
+    func authorityLocationExcludesSecondCoordinator() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let location = AuthorityOwnershipLocation(authoritiesRoot: root, profileID: NetworkProfileID())
+        try FileManager.default.createDirectory(at: location.bundleURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+
+        func useOwner() async throws {
+            let owner = try await AuthorityTrustStateCoordinator.openExclusively(
+                authority: authority, networkID: network, environment: "test", location: location, now: now
+            )
+            await #expect(throws: AuthorityLedgerLease.Failure.alreadyOwned) {
+                _ = try await AuthorityTrustStateCoordinator.openExclusively(
+                    authority: authority, networkID: network, environment: "test", location: location, now: now
+                )
+            }
+            try await owner.renameNetwork(to: "Owned", now: now)
+        }
+        try await useOwner()
+        let reopened = try await AuthorityTrustStateCoordinator.openExclusively(
+            authority: authority, networkID: network, environment: "test", location: location, now: now
+        )
+        #expect(await reopened.membershipSnapshot().claims.networkDisplayName == "Owned")
+    }
+
     @Test("Replacing the authorities root permits another lease")
     func authorityLocationRootReplacementCharacterization() throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

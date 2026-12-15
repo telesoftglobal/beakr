@@ -134,6 +134,18 @@ public actor AuthorityTrustStateCoordinator: CertificateEnrollmentMembershipPubl
     /// production callers continue to use the existing startup path.
     static func openExclusively(
         authority: CredentialAuthority, networkID: NetworkID, environment: String,
+        networkDisplayName: String = "Network", location: AuthorityOwnershipLocation, now: Date = Date()
+    ) async throws -> AuthorityTrustStateCoordinator {
+        try await openExclusively(
+            authority: authority, networkID: networkID, environment: environment,
+            networkDisplayName: networkDisplayName,
+            ledgerURL: location.bundleURL.appendingPathComponent(NetworkBootstrap.trustLedgerFilename),
+            lockURL: location.lockURL, now: now
+        )
+    }
+
+    static func openExclusively(
+        authority: CredentialAuthority, networkID: NetworkID, environment: String,
         networkDisplayName: String = "Network", ledgerURL: URL, lockURL: URL, now: Date = Date()
     ) async throws -> AuthorityTrustStateCoordinator {
         let lease = try AuthorityLedgerLease(lockURL: lockURL)
