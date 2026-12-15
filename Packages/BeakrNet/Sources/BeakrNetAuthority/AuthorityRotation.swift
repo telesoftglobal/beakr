@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import BeakrNetCore
+import SQLite3
 
 /// Unintegrated experiment; callers must independently trust the expected key,
 /// network and environment. A signature alone does not establish freshness.
@@ -363,6 +364,61 @@ package enum ExperimentalIdentityProcessFixture {
         state.lastDigest = digest
         state.lastKey = input.newKey
         try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+    }
+
+    /// Disposable transaction experiment, not an authenticated witness store.
+    package static func challengeTransaction(_ input: Input, mode: String,
+                                             beforeCommit: () throws -> Void = {},
+                                             afterCommit: () throws -> Void = {}) throws {
+        enum Failure: Error { case database, invalidInput, conflict }
+        guard let challengeText = String(data: input.identity, encoding: .utf8),
+              let challenge = UUID(uuidString: challengeText) else { throw Failure.invalidInput }
+        let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
+        try transition.verify(expectedKey: input.oldKey, networkID: input.networkID, environment: input.environment,
+                              oldDigest: input.oldDigest, oldGeneration: input.generation)
+        var database: OpaquePointer?
+        guard sqlite3_open(input.directory.appendingPathComponent("challenge-fixture.sqlite").path, &database) == SQLITE_OK,
+              let database else { if let database { sqlite3_close(database) }; throw Failure.database }
+        defer { sqlite3_close(database) }
+        sqlite3_busy_timeout(database, 5_000)
+        func execute(_ sql: String) throws {
+            guard sqlite3_exec(database, sql, nil, nil, nil) == SQLITE_OK else { throw Failure.database }
+        }
+        func scalar(_ sql: String) throws -> Int64 {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw Failure.database }
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_step(statement) == SQLITE_ROW else { throw Failure.database }
+            return sqlite3_column_int64(statement, 0)
+        }
+        // UUIDs and hex digests are canonical alphabets, not arbitrary SQL input.
+        let challengeID = challenge.uuidString.lowercased()
+        let operation = transition.claims.operationID.uuidString.lowercased()
+        let digest = transition.claims.newDigest.map { String(format: "%02x", $0) }.joined()
+        if mode == "init" {
+            try execute("CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL)")
+            return
+        }
+        if mode == "issue" {
+            try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0)")
+            return
+        }
+        guard mode == "admit" else { throw Failure.invalidInput }
+        try execute("BEGIN IMMEDIATE")
+        var committed = false
+        defer { if !committed { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+        try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND used=0")
+        guard sqlite3_changes(database) == 1 else { throw Failure.conflict }
+        let count = try scalar("SELECT COUNT(*) FROM pending")
+        if count == 0 {
+            try execute("INSERT INTO pending VALUES (1, '\(operation)', '\(digest)')")
+        } else {
+            guard try scalar("SELECT COUNT(*) FROM pending WHERE operation='\(operation)' AND digest='\(digest)'") == 1 else { throw Failure.conflict }
+        }
+        try beforeCommit()
+        try execute("COMMIT")
+        committed = true
+        try afterCommit()
     }
 }
 

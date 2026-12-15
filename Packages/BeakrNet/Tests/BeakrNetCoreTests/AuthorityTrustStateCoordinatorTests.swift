@@ -1416,6 +1416,62 @@ struct AuthorityTrustStateCoordinatorTests {
             let nextClient = try witnessProcess("witness-admit", input: nextURL)
             nextClient.waitUntilExit()
             #expect(nextClient.terminationStatus == 0)
+
+            let transactionRoot = root.appendingPathComponent("transaction", isDirectory: true)
+            try FileManager.default.createDirectory(at: transactionRoot, withIntermediateDirectories: true)
+            func transactionInput(_ challenge: UUID, _ candidate: ExperimentalIdentityTransition) throws -> URL {
+                let input = ExperimentalIdentityProcessFixture.Input(
+                    directory: transactionRoot, identity: Data(challenge.uuidString.utf8),
+                    transition: try encoder.encode(candidate), oldDigest: oldDigest, newDigest: candidate.claims.newDigest,
+                    oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                    networkID: network, environment: "test", generation: 0)
+                let url = root.appendingPathComponent("transaction-\(UUID().uuidString).json")
+                try encoder.encode(input).write(to: url)
+                return url
+            }
+            func runTransaction(_ mode: String, _ input: URL) throws -> Int32 {
+                let process = try witnessProcess(mode, input: input)
+                process.waitUntilExit()
+                return process.terminationStatus
+            }
+            func terminateAt(_ mode: String, _ input: URL) throws {
+                try? FileManager.default.removeItem(at: readyURL)
+                let process = try witnessProcess(mode, input: input)
+                defer { if process.isRunning { process.terminate(); process.waitUntilExit() } }
+                let deadline = Date().addingTimeInterval(5)
+                while !FileManager.default.fileExists(atPath: readyURL.path), process.isRunning, Date() < deadline {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                guard FileManager.default.fileExists(atPath: readyURL.path), process.isRunning else { throw Failure.invalidRecord }
+                process.terminate()
+                process.waitUntilExit()
+            }
+            let beforeInput = try transactionInput(UUID(), transition)
+            #expect(try runTransaction("transaction-init", beforeInput) == 0)
+            #expect(try runTransaction("transaction-issue", beforeInput) == 0)
+            try terminateAt("transaction-before", beforeInput)
+            #expect(try runTransaction("transaction-admit", beforeInput) == 0)
+            #expect(try runTransaction("transaction-admit", beforeInput) == 1)
+            let committedInput = try transactionInput(UUID(), transition)
+            #expect(try runTransaction("transaction-issue", committedInput) == 0)
+            try terminateAt("transaction-after", committedInput)
+            #expect(try runTransaction("transaction-admit", committedInput) == 1)
+            let retryInput = try transactionInput(UUID(), transition)
+            #expect(try runTransaction("transaction-issue", retryInput) == 0)
+            #expect(try runTransaction("transaction-admit", retryInput) == 0)
+            let conflictChallenge = UUID()
+            let conflictInput = try transactionInput(conflictChallenge, rivalTransition)
+            let conflictRetry = try transactionInput(conflictChallenge, transition)
+            #expect(try runTransaction("transaction-issue", conflictInput) == 0)
+            #expect(try runTransaction("transaction-admit", conflictInput) == 1)
+            #expect(try runTransaction("transaction-admit", conflictRetry) == 0)
+            let raceInput = try transactionInput(UUID(), transition)
+            #expect(try runTransaction("transaction-issue", raceInput) == 0)
+            let racer1 = try witnessProcess("transaction-admit", input: raceInput)
+            let racer2 = try witnessProcess("transaction-admit", input: raceInput)
+            racer1.waitUntilExit()
+            racer2.waitUntilExit()
+            #expect((racer1.terminationStatus == 0) != (racer2.terminationStatus == 0))
         }
         #endif
     }

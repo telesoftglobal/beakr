@@ -36,6 +36,22 @@ do {
             try Data().write(to: ready)
             Thread.sleep(forTimeInterval: 30)
         })
+    case "transaction-init":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "init")
+    case "transaction-issue":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "issue")
+    case "transaction-admit":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "admit")
+    case "transaction-before":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "admit", beforeCommit: {
+            try Data().write(to: ready)
+            Thread.sleep(forTimeInterval: 30)
+        })
+    case "transaction-after":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "admit", afterCommit: {
+            try Data().write(to: ready)
+            Thread.sleep(forTimeInterval: 30)
+        })
     default:
         exit(2)
     }
