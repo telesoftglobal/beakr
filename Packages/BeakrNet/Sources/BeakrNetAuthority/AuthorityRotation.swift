@@ -39,6 +39,48 @@ struct ExperimentalAuthorityIdentity: Codable, Sendable {
     enum Failure: Error { case invalid }
 }
 
+/// Prototype only: authorization policy and durable baseline storage are separate.
+struct ExperimentalIdentityTransition: Codable, Sendable {
+    struct Claims: Codable, Sendable {
+        let version: Int
+        let operationID: UUID
+        let networkID: NetworkID
+        let environment: String
+        let oldDigest: Data
+        let newDigest: Data
+        let oldGeneration: UInt64
+        let newGeneration: UInt64
+    }
+    let claims: Claims
+    let signature: Data
+
+    static func issue(authority: CredentialAuthority, claims: Claims) throws -> Self {
+        let key = try P256.Signing.PrivateKey(rawRepresentation: authority.privateKeyRepresentation)
+        return Self(claims: claims, signature: try key.signature(for: transcript(claims)).derRepresentation)
+    }
+
+    func verify(expectedKey: Data, networkID: NetworkID, environment: String,
+                oldDigest: Data, oldGeneration: UInt64) throws {
+        let (next, overflow) = oldGeneration.addingReportingOverflow(1)
+        guard !overflow, claims.version == 1, !environment.isEmpty,
+              claims.networkID == networkID, claims.environment == environment,
+              oldDigest.count == 32, claims.oldDigest == oldDigest,
+              claims.newDigest.count == 32, claims.newDigest != oldDigest,
+              claims.oldGeneration == oldGeneration, claims.newGeneration == next,
+              let key = try? P256.Signing.PublicKey(x963Representation: expectedKey),
+              let signature = try? P256.Signing.ECDSASignature(derRepresentation: signature),
+              key.isValidSignature(signature, for: try Self.transcript(claims)) else {
+            throw ExperimentalAuthorityIdentity.Failure.invalid
+        }
+    }
+
+    private static func transcript(_ claims: Claims) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return Data("beakr.experimental.identity-transition.v1\n".utf8) + (try encoder.encode(claims))
+    }
+}
+
 public struct AuthorityRotationStatement: Codable, Equatable, Sendable {
     public static let currentVersion = 1
 

@@ -1113,6 +1113,145 @@ struct AuthorityTrustStateCoordinatorTests {
         }
     }
 
+    @Test("Pending identity update resumes only with the expected replacement")
+    func pendingIdentityUpdateRecoveryModel() throws {
+        enum Failure: Error { case missingReplacement, unexpectedReplacement }
+        enum Baseline { case current(Data), pending(old: Data, new: Data, transition: ExperimentalIdentityTransition), finalized(Data) }
+        let oldAuthority = CredentialAuthority()
+        let newAuthority = CredentialAuthority()
+        let network = NetworkID()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let old = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: oldAuthority, networkID: network, environment: "test"))
+        let new = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: newAuthority, networkID: network, environment: "test"))
+        let oldDigest = Data(SHA256.hash(data: old))
+        let newDigest = Data(SHA256.hash(data: new))
+
+        let claims = ExperimentalIdentityTransition.Claims(
+            version: 1, operationID: UUID(), networkID: network, environment: "test",
+            oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 1
+        )
+        let transition = try ExperimentalIdentityTransition.issue(authority: oldAuthority, claims: claims)
+        try transition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                              environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+        let altered = ExperimentalIdentityTransition(
+            claims: .init(version: 1, operationID: claims.operationID, networkID: network, environment: "test",
+                          oldDigest: oldDigest, newDigest: Data(repeating: 0, count: 32), oldGeneration: 0, newGeneration: 1),
+            signature: transition.signature
+        )
+        #expect(throws: (any Error).self) {
+            try altered.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                               environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+        }
+        #expect(throws: (any Error).self) {
+            try transition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                  environment: "test", oldDigest: oldDigest, oldGeneration: 1)
+        }
+        #expect(throws: (any Error).self) {
+            try transition.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network,
+                                  environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+        }
+        #expect(throws: (any Error).self) {
+            try transition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: NetworkID(),
+                                  environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+        }
+        #expect(throws: (any Error).self) {
+            try transition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                  environment: "other", oldDigest: oldDigest, oldGeneration: 0)
+        }
+        #expect(throws: (any Error).self) {
+            try transition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                  environment: "test", oldDigest: oldDigest, oldGeneration: .max)
+        }
+        let changedOperation = ExperimentalIdentityTransition(
+            claims: .init(version: 1, operationID: UUID(), networkID: network, environment: "test",
+                          oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 1),
+            signature: transition.signature
+        )
+        #expect(throws: (any Error).self) {
+            try changedOperation.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                        environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+        }
+
+        // This model assumes the pending baseline was independently authorized
+        // and atomically stored; it does not implement either guarantee.
+        func recover(_ baseline: Baseline, current: Data, staged: Data?) throws -> Data {
+            switch baseline {
+            case .current(let expected), .finalized(let expected):
+                guard Data(SHA256.hash(data: current)) == expected else { throw Failure.unexpectedReplacement }
+                return current
+            case .pending(let expectedOld, let expectedNew, let pendingTransition):
+                try pendingTransition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                             environment: "test", oldDigest: expectedOld, oldGeneration: 0)
+                guard pendingTransition.claims.newDigest == expectedNew else { throw Failure.unexpectedReplacement }
+                let currentDigest = Data(SHA256.hash(data: current))
+                if currentDigest == expectedNew { return current }
+                guard currentDigest == expectedOld else { throw Failure.unexpectedReplacement }
+                guard let staged else { throw Failure.missingReplacement }
+                guard Data(SHA256.hash(data: staged)) == expectedNew else { throw Failure.unexpectedReplacement }
+                return staged
+            }
+        }
+
+        #expect(try recover(.current(oldDigest), current: old, staged: new) == old)
+        #expect(try recover(.pending(old: oldDigest, new: newDigest, transition: transition), current: old, staged: new) == new)
+        #expect(try recover(.pending(old: oldDigest, new: newDigest, transition: transition), current: new, staged: nil) == new)
+        #expect(try recover(.finalized(newDigest), current: new, staged: nil) == new)
+        #expect(throws: Failure.self) { try recover(.pending(old: oldDigest, new: newDigest, transition: transition), current: old, staged: nil) }
+        #expect(throws: Failure.self) { try recover(.pending(old: oldDigest, new: newDigest, transition: transition), current: old, staged: old) }
+        #expect(throws: (any Error).self) { try recover(.pending(old: oldDigest, new: newDigest, transition: altered), current: old, staged: new) }
+        #expect(throws: Failure.self) { try recover(.finalized(newDigest), current: old, staged: nil) }
+        let replacement = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: new)
+        try replacement.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test")
+    }
+
+    @Test("Identity baseline gates disposable ledger restart")
+    func identityBaselineGatesRestart() async throws {
+        enum FixtureError: Error { case missingBaseline, changedRecord }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let location = AuthorityOwnershipLocation(authoritiesRoot: root, profileID: NetworkProfileID())
+        try FileManager.default.createDirectory(at: location.bundleURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let recordURL = location.bundleURL.appendingPathComponent("identity.json")
+        let ledgerURL = location.bundleURL.appendingPathComponent(NetworkBootstrap.trustLedgerFilename)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let earlier = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: authority, networkID: network, environment: "test"))
+        let current = try encoder.encode(ExperimentalAuthorityIdentity.issue(authority: authority, networkID: network, environment: "test"))
+        let baseline = Data(SHA256.hash(data: current))
+        try current.write(to: recordURL)
+
+        func open(baseline: Data?) async throws {
+            guard let baseline else { throw FixtureError.missingBaseline }
+            let bytes = try Data(contentsOf: recordURL)
+            guard Data(SHA256.hash(data: bytes)) == baseline else { throw FixtureError.changedRecord }
+            let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: bytes)
+            try identity.verify(expectedKey: authority.publicKeyRepresentation, networkID: network, environment: "test")
+            _ = try await AuthorityTrustStateCoordinator.openExclusively(
+                authority: authority, networkID: network, environment: "test", location: location, now: now
+            )
+        }
+
+        try await open(baseline: baseline)
+        let ledger = try Data(contentsOf: ledgerURL)
+        try await open(baseline: baseline)
+        await #expect(throws: FixtureError.self) { try await open(baseline: nil) }
+        try FileManager.default.removeItem(at: recordURL)
+        await #expect(throws: (any Error).self) { try await open(baseline: baseline) }
+        try Data("tampered".utf8).write(to: recordURL)
+        await #expect(throws: FixtureError.self) { try await open(baseline: baseline) }
+        #expect(earlier != current)
+        try earlier.write(to: recordURL)
+        await #expect(throws: FixtureError.self) { try await open(baseline: baseline) }
+        #expect(try Data(contentsOf: ledgerURL) == ledger)
+        // A baseline rolled back with the record cannot establish freshness.
+        try await open(baseline: Data(SHA256.hash(data: earlier)))
+        #expect(try Data(contentsOf: ledgerURL) == ledger)
+    }
+
     @Test("Empty authority ledger binds network but not environment")
     func emptyAuthorityLocationEnvironmentCharacterization() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
