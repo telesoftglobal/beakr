@@ -99,6 +99,10 @@ let package = Package(
             name: "BeakrNetAuthorityServer",
             dependencies: ["BeakrNetCore", "BeakrNetSecurity", "BeakrNetAuthority", "BeakrNetOperations"]
         ),
+        .executableTarget(
+            name: "BeakrNetIdentityFixture",
+            dependencies: ["BeakrNetAuthority"]
+        ),
         .testTarget(
             name: "BeakrNetCoreTests",
             dependencies: ["BeakrNetCore", "BeakrNetSecurity", "BeakrNetAuthority", "BeakrNetRelayTransport", "BeakrNetTestSupport"]

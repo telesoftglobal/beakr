@@ -1115,7 +1115,7 @@ struct AuthorityTrustStateCoordinatorTests {
 
     @Test("File-backed identity staging survives modeled interruptions")
     func fileBackedIdentityUpdateModel() throws {
-        enum Failure: Error { case invalidRecord }
+        typealias Failure = ExperimentalIdentityFiles.Failure
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
@@ -1139,34 +1139,16 @@ struct AuthorityTrustStateCoordinatorTests {
         // Baseline state is simulated independently in memory. Atomic writes here
         // do not prove power-loss durability or atomic baseline persistence.
         func restart(pending: Bool, finalized: Bool) throws -> Data {
-            let current = try Data(contentsOf: currentURL)
-            let digest = Data(SHA256.hash(data: current))
-            if finalized {
-                guard digest == newDigest else { throw Failure.invalidRecord }
-                return current
-            }
-            if !pending {
-                guard digest == oldDigest else { throw Failure.invalidRecord }
-                return current
-            }
-            let savedTransition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: Data(contentsOf: transitionURL))
-            try savedTransition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
-                                       environment: "test", oldDigest: oldDigest, oldGeneration: 0)
-            guard savedTransition.claims.newDigest == newDigest else { throw Failure.invalidRecord }
-            if digest == newDigest { return current }
-            guard digest == oldDigest else { throw Failure.invalidRecord }
-            let staged = try Data(contentsOf: stagedURL)
-            guard Data(SHA256.hash(data: staged)) == newDigest else { throw Failure.invalidRecord }
-            let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: staged)
-            try identity.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test")
-            try staged.write(to: currentURL, options: .atomic)
-            return staged
+            let baseline: ExperimentalIdentityFiles.Baseline = finalized ? .finalized(newDigest) :
+                (pending ? .pending(old: oldDigest, new: newDigest) : .current(oldDigest))
+            return try ExperimentalIdentityFiles.recover(directory: root, baseline: baseline,
+                oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                networkID: network, environment: "test", generation: 0)
         }
 
         try old.write(to: currentURL, options: .atomic)
         #expect(try restart(pending: false, finalized: false) == old)
-        try new.write(to: stagedURL, options: .atomic)
-        try encoder.encode(transition).write(to: transitionURL, options: .atomic)
+        try ExperimentalIdentityFiles.stage(identity: new, transition: transition, directory: root)
         #expect(try restart(pending: false, finalized: false) == old)
         #expect(try restart(pending: true, finalized: false) == new)
         #expect(try restart(pending: true, finalized: false) == new)
@@ -1227,6 +1209,41 @@ struct AuthorityTrustStateCoordinatorTests {
         interrupted.waitUntilExit()
         #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
         #expect(try Data(contentsOf: currentURL) == old)
+
+        if let helperPath = ProcessInfo.processInfo.environment["BEAKR_IDENTITY_FIXTURE_HELPER"] {
+            let input = ExperimentalIdentityProcessFixture.Input(
+                directory: root, identity: new, transition: try encoder.encode(transition),
+                oldDigest: oldDigest, newDigest: newDigest, oldKey: oldAuthority.publicKeyRepresentation,
+                newKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test", generation: 0)
+            let inputURL = root.appendingPathComponent("helper-input.json")
+            try encoder.encode(input).write(to: inputURL)
+            func launch(_ mode: String) throws -> Process {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: helperPath)
+                process.arguments = [mode, inputURL.path, readyURL.path]
+                try process.run()
+                return process
+            }
+            for mode in ["stage-partial", "stage"] {
+                try old.write(to: currentURL, options: .atomic)
+                try? FileManager.default.removeItem(at: stagedURL)
+                try? FileManager.default.removeItem(at: transitionURL)
+                try? FileManager.default.removeItem(at: readyURL)
+                let writer = try launch(mode)
+                defer { if writer.isRunning { writer.terminate(); writer.waitUntilExit() } }
+                let limit = Date().addingTimeInterval(5)
+                while !FileManager.default.fileExists(atPath: readyURL.path), writer.isRunning, Date() < limit {
+                    Thread.sleep(forTimeInterval: 0.01)
+                }
+                guard FileManager.default.fileExists(atPath: readyURL.path), writer.isRunning else { throw Failure.invalidRecord }
+                writer.terminate()
+                writer.waitUntilExit()
+                let reader = try launch("recover")
+                reader.waitUntilExit()
+                #expect(reader.terminationStatus == (mode == "stage" ? 0 : 1))
+                #expect(try Data(contentsOf: currentURL) == (mode == "stage" ? new : old))
+            }
+        }
         #endif
     }
 

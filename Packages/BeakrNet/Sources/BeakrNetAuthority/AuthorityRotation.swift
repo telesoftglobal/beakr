@@ -81,6 +81,81 @@ struct ExperimentalIdentityTransition: Codable, Sendable {
     }
 }
 
+/// File experiment only. The caller supplies a trusted baseline and must
+/// coordinate access and provide any required durability guarantees.
+enum ExperimentalIdentityFiles {
+    enum Baseline { case current(Data), pending(old: Data, new: Data), finalized(Data) }
+    enum Failure: Error { case invalidRecord }
+
+    static func stage(identity: Data, transition: ExperimentalIdentityTransition, directory: URL,
+                      afterIdentity: () throws -> Void = {}) throws {
+        try identity.write(to: directory.appendingPathComponent("identity.pending"), options: .atomic)
+        try afterIdentity()
+        try JSONEncoder().encode(transition).write(to: directory.appendingPathComponent("transition.json"), options: .atomic)
+    }
+
+    static func recover(directory: URL, baseline: Baseline, oldKey: Data, newKey: Data,
+                        networkID: NetworkID, environment: String, generation: UInt64) throws -> Data {
+        let currentURL = directory.appendingPathComponent("identity.json")
+        let current = try Data(contentsOf: currentURL)
+        let digest = Data(SHA256.hash(data: current))
+        switch baseline {
+        case .current(let expected), .finalized(let expected):
+            guard digest == expected else { throw Failure.invalidRecord }
+            return current
+        case .pending(let old, let new):
+            let bytes = try Data(contentsOf: directory.appendingPathComponent("transition.json"))
+            let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: bytes)
+            try transition.verify(expectedKey: oldKey, networkID: networkID, environment: environment,
+                                  oldDigest: old, oldGeneration: generation)
+            guard transition.claims.newDigest == new else { throw Failure.invalidRecord }
+            if digest == new { return current }
+            guard digest == old else { throw Failure.invalidRecord }
+            let staged = try Data(contentsOf: directory.appendingPathComponent("identity.pending"))
+            guard Data(SHA256.hash(data: staged)) == new else { throw Failure.invalidRecord }
+            let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: staged)
+            try identity.verify(expectedKey: newKey, networkID: networkID, environment: environment)
+            try staged.write(to: currentURL, options: .atomic)
+            return staged
+        }
+    }
+}
+
+/// Package-only bridge for the disposable subprocess fixture.
+package enum ExperimentalIdentityProcessFixture {
+    package struct Input: Codable {
+        package let directory: URL
+        package let identity: Data
+        package let transition: Data
+        package let oldDigest: Data
+        package let newDigest: Data
+        package let oldKey: Data
+        package let newKey: Data
+        package let networkID: NetworkID
+        package let environment: String
+        package let generation: UInt64
+
+        package init(directory: URL, identity: Data, transition: Data, oldDigest: Data, newDigest: Data,
+                     oldKey: Data, newKey: Data, networkID: NetworkID, environment: String, generation: UInt64) {
+            self.directory = directory; self.identity = identity; self.transition = transition
+            self.oldDigest = oldDigest; self.newDigest = newDigest; self.oldKey = oldKey; self.newKey = newKey
+            self.networkID = networkID; self.environment = environment; self.generation = generation
+        }
+    }
+
+    package static func stage(_ input: Input, afterIdentity: () throws -> Void) throws {
+        let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
+        try ExperimentalIdentityFiles.stage(identity: input.identity, transition: transition,
+                                            directory: input.directory, afterIdentity: afterIdentity)
+    }
+
+    package static func recover(_ input: Input) throws -> Data {
+        try ExperimentalIdentityFiles.recover(directory: input.directory,
+            baseline: .pending(old: input.oldDigest, new: input.newDigest), oldKey: input.oldKey,
+            newKey: input.newKey, networkID: input.networkID, environment: input.environment, generation: input.generation)
+    }
+}
+
 public struct AuthorityRotationStatement: Codable, Equatable, Sendable {
     public static let currentVersion = 1
 
