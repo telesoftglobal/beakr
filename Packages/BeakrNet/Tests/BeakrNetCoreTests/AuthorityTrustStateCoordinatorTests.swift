@@ -1284,6 +1284,90 @@ struct AuthorityTrustStateCoordinatorTests {
                     #expect(try Data(contentsOf: currentURL) == new)
                 }
             }
+
+            let witnessRoot = root.appendingPathComponent("witness", isDirectory: true)
+            try FileManager.default.createDirectory(at: witnessRoot, withIntermediateDirectories: true)
+            let rivalTransition = try ExperimentalIdentityTransition.issue(authority: oldAuthority, claims: .init(
+                version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: oldDigest,
+                newDigest: Data(SHA256.hash(data: Data("rival".utf8))), oldGeneration: 0, newGeneration: 1))
+            func witnessInput(_ candidate: ExperimentalIdentityTransition) throws -> ExperimentalIdentityProcessFixture.Input {
+                .init(directory: witnessRoot, identity: new, transition: try encoder.encode(candidate),
+                      oldDigest: oldDigest, newDigest: candidate.claims.newDigest,
+                      oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                      networkID: network, environment: "test", generation: 0)
+            }
+            let firstURL = root.appendingPathComponent("witness-first.json")
+            let rivalURL = root.appendingPathComponent("witness-rival.json")
+            try encoder.encode(witnessInput(transition)).write(to: firstURL)
+            try encoder.encode(witnessInput(rivalTransition)).write(to: rivalURL)
+            func witnessProcess(_ mode: String, input: URL) throws -> Process {
+                let process = Process()
+                process.executableURL = URL(fileURLWithPath: helperPath)
+                process.arguments = [mode, input.path, readyURL.path]
+                try process.run()
+                return process
+            }
+            let initializer = try witnessProcess("witness-init", input: firstURL)
+            initializer.waitUntilExit()
+            #expect(initializer.terminationStatus == 0)
+            try? FileManager.default.removeItem(at: readyURL)
+            let stopped = try witnessProcess("witness-before", input: firstURL)
+            defer { if stopped.isRunning { stopped.terminate(); stopped.waitUntilExit() } }
+            let witnessDeadline = Date().addingTimeInterval(5)
+            while !FileManager.default.fileExists(atPath: readyURL.path), stopped.isRunning, Date() < witnessDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            guard FileManager.default.fileExists(atPath: readyURL.path), stopped.isRunning else { throw Failure.invalidRecord }
+            stopped.terminate()
+            stopped.waitUntilExit()
+            let client1 = try witnessProcess("witness-admit", input: firstURL)
+            let client2 = try witnessProcess("witness-admit", input: rivalURL)
+            client1.waitUntilExit()
+            client2.waitUntilExit()
+            guard (client1.terminationStatus == 0) != (client2.terminationStatus == 0) else { throw Failure.invalidRecord }
+            let winningURL = client1.terminationStatus == 0 ? firstURL : rivalURL
+            let losingURL = client1.terminationStatus == 0 ? rivalURL : firstURL
+            let winnerRetry = try witnessProcess("witness-admit", input: winningURL)
+            winnerRetry.waitUntilExit()
+            #expect(winnerRetry.terminationStatus == 0)
+            let loserRetry = try witnessProcess("witness-admit", input: losingURL)
+            loserRetry.waitUntilExit()
+            #expect(loserRetry.terminationStatus == 1)
+
+            let afterRoot = root.appendingPathComponent("witness-after", isDirectory: true)
+            try FileManager.default.createDirectory(at: afterRoot, withIntermediateDirectories: true)
+            let afterInput = ExperimentalIdentityProcessFixture.Input(
+                directory: afterRoot, identity: new, transition: try encoder.encode(transition),
+                oldDigest: oldDigest, newDigest: newDigest, oldKey: oldAuthority.publicKeyRepresentation,
+                newKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test", generation: 0)
+            let afterURL = root.appendingPathComponent("witness-after-input.json")
+            try encoder.encode(afterInput).write(to: afterURL)
+            let afterInitializer = try witnessProcess("witness-init", input: afterURL)
+            afterInitializer.waitUntilExit()
+            #expect(afterInitializer.terminationStatus == 0)
+            try? FileManager.default.removeItem(at: readyURL)
+            let stoppedAfter = try witnessProcess("witness-after", input: afterURL)
+            defer { if stoppedAfter.isRunning { stoppedAfter.terminate(); stoppedAfter.waitUntilExit() } }
+            let afterDeadline = Date().addingTimeInterval(5)
+            while !FileManager.default.fileExists(atPath: readyURL.path), stoppedAfter.isRunning, Date() < afterDeadline {
+                Thread.sleep(forTimeInterval: 0.01)
+            }
+            guard FileManager.default.fileExists(atPath: readyURL.path), stoppedAfter.isRunning else { throw Failure.invalidRecord }
+            stoppedAfter.terminate()
+            stoppedAfter.waitUntilExit()
+            let afterRetry = try witnessProcess("witness-admit", input: afterURL)
+            afterRetry.waitUntilExit()
+            #expect(afterRetry.terminationStatus == 0)
+            let afterRivalInput = ExperimentalIdentityProcessFixture.Input(
+                directory: afterRoot, identity: new, transition: try encoder.encode(rivalTransition),
+                oldDigest: oldDigest, newDigest: rivalTransition.claims.newDigest,
+                oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
+                networkID: network, environment: "test", generation: 0)
+            let afterRivalURL = root.appendingPathComponent("witness-after-rival.json")
+            try encoder.encode(afterRivalInput).write(to: afterRivalURL)
+            let afterConflict = try witnessProcess("witness-admit", input: afterRivalURL)
+            afterConflict.waitUntilExit()
+            #expect(afterConflict.terminationStatus == 1)
         }
         #endif
     }

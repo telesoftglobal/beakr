@@ -214,6 +214,43 @@ package enum ExperimentalIdentityProcessFixture {
             baseline: .pending(old: input.oldDigest, new: input.newDigest), oldKey: input.oldKey,
             newKey: input.newKey, networkID: input.networkID, environment: input.environment, generation: input.generation)
     }
+
+    private struct WitnessState: Codable {
+        let oldDigest: Data
+        let generation: UInt64
+        var operationID: UUID?
+        var successorDigest: Data?
+    }
+
+    /// Disposable local model; the caller creates an empty, private directory.
+    package static func initializeWitness(_ input: Input) throws {
+        let state = WitnessState(oldDigest: input.oldDigest, generation: input.generation)
+        try JSONEncoder().encode(state).write(to: input.directory.appendingPathComponent("witness.json"),
+                                              options: .withoutOverwriting)
+    }
+
+    package static func admitWitness(_ input: Input, beforeWrite: () throws -> Void = {},
+                                     afterWrite: () throws -> Void = {}) throws {
+        let lease = try AuthorityLedgerLease(lockURL: input.directory.appendingPathComponent("witness.lock"))
+        defer { withExtendedLifetime(lease) {} }
+        let stateURL = input.directory.appendingPathComponent("witness.json")
+        var state = try JSONDecoder().decode(WitnessState.self, from: Data(contentsOf: stateURL))
+        let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
+        try transition.verify(expectedKey: input.oldKey, networkID: input.networkID, environment: input.environment,
+                              oldDigest: state.oldDigest, oldGeneration: state.generation)
+        if let operation = state.operationID {
+            guard operation == transition.claims.operationID, state.successorDigest == transition.claims.newDigest else {
+                throw ExperimentalIdentityWitness.Failure.conflict
+            }
+            return
+        }
+        guard state.successorDigest == nil else { throw ExperimentalIdentityWitness.Failure.conflict }
+        state.operationID = transition.claims.operationID
+        state.successorDigest = transition.claims.newDigest
+        try beforeWrite()
+        try JSONEncoder().encode(state).write(to: stateURL, options: .atomic)
+        try afterWrite()
+    }
 }
 
 public struct AuthorityRotationStatement: Codable, Equatable, Sendable {

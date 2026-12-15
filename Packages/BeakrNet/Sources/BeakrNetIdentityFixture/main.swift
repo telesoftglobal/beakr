@@ -20,6 +20,20 @@ do {
         Thread.sleep(forTimeInterval: 30)
     case "recover":
         _ = try ExperimentalIdentityProcessFixture.recover(input)
+    case "witness-init":
+        try ExperimentalIdentityProcessFixture.initializeWitness(input)
+    case "witness-admit":
+        try ExperimentalIdentityProcessFixture.admitWitness(input)
+    case "witness-before":
+        try ExperimentalIdentityProcessFixture.admitWitness(input, beforeWrite: {
+            try Data().write(to: ready)
+            Thread.sleep(forTimeInterval: 30)
+        })
+    case "witness-after":
+        try ExperimentalIdentityProcessFixture.admitWitness(input, afterWrite: {
+            try Data().write(to: ready)
+            Thread.sleep(forTimeInterval: 30)
+        })
     default:
         exit(2)
     }
