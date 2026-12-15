@@ -1187,6 +1187,47 @@ struct AuthorityTrustStateCoordinatorTests {
         try Data("corrupt".utf8).write(to: transitionURL, options: .atomic)
         #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
         #expect(try Data(contentsOf: currentURL) == old)
+
+        #if os(macOS)
+        // A separate process stages fixture bytes and signals after both writes.
+        // The parent then terminates it; the baseline is still simulated here.
+        let sourceIdentity = root.appendingPathComponent("source-identity")
+        let sourceTransition = root.appendingPathComponent("source-transition")
+        let readyURL = root.appendingPathComponent("child-ready")
+        try new.write(to: sourceIdentity)
+        try encoder.encode(transition).write(to: sourceTransition)
+        let child = Process()
+        child.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        child.arguments = ["-MFile::Copy=copy", "-e", "copy($ARGV[0],$ARGV[2]) or exit 2; copy($ARGV[1],$ARGV[3]) or exit 3; open(my $f,'>',$ARGV[4]) or exit 4; print $f 'ready'; close($f) or exit 5; sleep 30;", sourceIdentity.path, sourceTransition.path, stagedURL.path, transitionURL.path, readyURL.path]
+        try child.run()
+        defer { if child.isRunning { child.terminate(); child.waitUntilExit() } }
+        let deadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: readyURL.path), child.isRunning, Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard FileManager.default.fileExists(atPath: readyURL.path), child.isRunning else { throw Failure.invalidRecord }
+        child.terminate()
+        child.waitUntilExit()
+        #expect(try restart(pending: true, finalized: false) == new)
+
+        try old.write(to: currentURL, options: .atomic)
+        try FileManager.default.removeItem(at: transitionURL)
+        try FileManager.default.removeItem(at: readyURL)
+        let interrupted = Process()
+        interrupted.executableURL = URL(fileURLWithPath: "/usr/bin/perl")
+        interrupted.arguments = ["-MFile::Copy=copy", "-e", "copy($ARGV[0],$ARGV[1]) or exit 2; open(my $f,'>',$ARGV[2]) or exit 3; print $f 'ready'; close($f) or exit 4; sleep 30;", sourceIdentity.path, stagedURL.path, readyURL.path]
+        try interrupted.run()
+        defer { if interrupted.isRunning { interrupted.terminate(); interrupted.waitUntilExit() } }
+        let earlyDeadline = Date().addingTimeInterval(5)
+        while !FileManager.default.fileExists(atPath: readyURL.path), interrupted.isRunning, Date() < earlyDeadline {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        guard FileManager.default.fileExists(atPath: readyURL.path), interrupted.isRunning else { throw Failure.invalidRecord }
+        interrupted.terminate()
+        interrupted.waitUntilExit()
+        #expect(throws: (any Error).self) { try restart(pending: true, finalized: false) }
+        #expect(try Data(contentsOf: currentURL) == old)
+        #endif
     }
 
     @Test("Pending identity update resumes only with the expected replacement")
@@ -1210,6 +1251,23 @@ struct AuthorityTrustStateCoordinatorTests {
         let transition = try ExperimentalIdentityTransition.issue(authority: oldAuthority, claims: claims)
         try transition.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
                               environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+        let invalidClaims: [ExperimentalIdentityTransition.Claims] = [
+            .init(version: 2, operationID: UUID(), networkID: network, environment: "test",
+                  oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 1),
+            .init(version: 1, operationID: UUID(), networkID: network, environment: "test",
+                  oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 2),
+            .init(version: 1, operationID: UUID(), networkID: network, environment: "test",
+                  oldDigest: oldDigest, newDigest: Data([0]), oldGeneration: 0, newGeneration: 1),
+            .init(version: 1, operationID: UUID(), networkID: network, environment: "test",
+                  oldDigest: oldDigest, newDigest: oldDigest, oldGeneration: 0, newGeneration: 1)
+        ]
+        for invalid in invalidClaims {
+            let signed = try ExperimentalIdentityTransition.issue(authority: oldAuthority, claims: invalid)
+            #expect(throws: (any Error).self) {
+                try signed.verify(expectedKey: oldAuthority.publicKeyRepresentation, networkID: network,
+                                  environment: "test", oldDigest: oldDigest, oldGeneration: 0)
+            }
+        }
         let altered = ExperimentalIdentityTransition(
             claims: .init(version: 1, operationID: claims.operationID, networkID: network, environment: "test",
                           oldDigest: oldDigest, newDigest: Data(repeating: 0, count: 32), oldGeneration: 0, newGeneration: 1),
