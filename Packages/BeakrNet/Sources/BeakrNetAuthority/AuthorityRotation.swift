@@ -84,12 +84,13 @@ struct ExperimentalIdentityTransition: Codable, Sendable {
 /// In-process model only. It is not a durable or independently trusted witness.
 actor ExperimentalIdentityWitness {
     enum Failure: Error { case conflict }
-    private let expectedKey: Data
+    private var expectedKey: Data
     private let networkID: NetworkID
     private let environment: String
-    private let oldDigest: Data
-    private let generation: UInt64
+    private var oldDigest: Data
+    private var generation: UInt64
     private var pending: (operationID: UUID, newDigest: Data)?
+    private var lastFinalized: (operationID: UUID, digest: Data, key: Data)?
 
     init(expectedKey: Data, networkID: NetworkID, environment: String, oldDigest: Data, generation: UInt64) {
         self.expectedKey = expectedKey; self.networkID = networkID; self.environment = environment
@@ -107,6 +108,23 @@ actor ExperimentalIdentityWitness {
             pending = (operation, digest)
         }
         return operation
+    }
+
+    func finalize(operationID: UUID, identity: Data, newKey: Data) throws {
+        if pending == nil, let lastFinalized,
+           lastFinalized.operationID == operationID, lastFinalized.key == newKey,
+           Data(SHA256.hash(data: identity)) == lastFinalized.digest { return }
+        guard let pending, pending.operationID == operationID,
+              Data(SHA256.hash(data: identity)) == pending.newDigest else { throw Failure.conflict }
+        let record = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: identity)
+        try record.verify(expectedKey: newKey, networkID: networkID, environment: environment)
+        let (nextGeneration, overflow) = generation.addingReportingOverflow(1)
+        guard !overflow else { throw Failure.conflict }
+        oldDigest = pending.newDigest
+        expectedKey = newKey
+        generation = nextGeneration
+        lastFinalized = (operationID, pending.newDigest, newKey)
+        self.pending = nil
     }
 }
 

@@ -1425,6 +1425,34 @@ struct AuthorityTrustStateCoordinatorTests {
         await #expect(throws: ExperimentalIdentityWitness.Failure.self) { try await witness.admit(changedRetry) }
     }
 
+    @Test("Modeled witness finalization advances the authority baseline")
+    func witnessFinalizationModel() async throws {
+        let old = CredentialAuthority()
+        let replacement = CredentialAuthority()
+        let network = NetworkID()
+        let oldDigest = Data(SHA256.hash(data: Data("old".utf8)))
+        let identity = try JSONEncoder().encode(ExperimentalAuthorityIdentity.issue(
+            authority: replacement, networkID: network, environment: "test"))
+        let newDigest = Data(SHA256.hash(data: identity))
+        let operation = UUID()
+        let transition = try ExperimentalIdentityTransition.issue(authority: old, claims: .init(
+            version: 1, operationID: operation, networkID: network, environment: "test",
+            oldDigest: oldDigest, newDigest: newDigest, oldGeneration: 0, newGeneration: 1))
+        let witness = ExperimentalIdentityWitness(expectedKey: old.publicKeyRepresentation,
+            networkID: network, environment: "test", oldDigest: oldDigest, generation: 0)
+        _ = try await witness.admit(transition)
+        await #expect(throws: ExperimentalIdentityWitness.Failure.self) {
+            try await witness.finalize(operationID: UUID(), identity: identity, newKey: replacement.publicKeyRepresentation)
+        }
+        try await witness.finalize(operationID: operation, identity: identity, newKey: replacement.publicKeyRepresentation)
+        try await witness.finalize(operationID: operation, identity: identity, newKey: replacement.publicKeyRepresentation)
+        await #expect(throws: (any Error).self) { _ = try await witness.admit(transition) }
+        let next = try ExperimentalIdentityTransition.issue(authority: replacement, claims: .init(
+            version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: newDigest,
+            newDigest: Data(SHA256.hash(data: Data("next".utf8))), oldGeneration: 1, newGeneration: 2))
+        #expect(try await witness.admit(next) == next.claims.operationID)
+    }
+
     @Test("Baseline enrollment requires an explicit new authority and independent witness")
     func baselineEnrollmentLifecycleModel() throws {
         enum Failure: Error { case missingBaseline, mismatch, notNew }

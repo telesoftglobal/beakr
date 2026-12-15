@@ -143,6 +143,8 @@ Disposable acceptance should exercise two independently running clients racing t
 
 An internal in-memory actor now models admission of one signed successor: a disposable concurrency test accepts one of two competing transitions, permits an identical retry, and rejects a changed successor even when it reuses the winning operation ID. All 56 authority transaction tests with the subprocess helper enabled and the Xcode build passed. Actor isolation is process-local; this is not a durable compare-and-set, receipt protocol or deployed witness.
 
+The actor model also finalizes an admitted identity after verifying its digest and signature, advances the key and generation, and accepts an exact finalization retry while retaining that operation in memory. A focused test rejects a wrong operation, confirms an old transition cannot be readmitted, and admits the next generation signed by the replacement authority. All 57 authority transaction tests with the subprocess helper enabled and the Xcode build passed. Restart, persistence, independent clients and trusted receipts are not implemented by this actor.
+
 ##### Baseline lifecycle proposal
 
 The following is a design for review, not an implemented storage or recovery guarantee. A baseline identifies a network, environment, current authority-record digest, generation and authorized recovery-key identity. Its authenticity and freshness must be established outside the authority bundle and outside any backup whose rollback it is intended to detect. A separately administered witness or operator-held checkpoint is a candidate, but its protection, availability and update semantics must be chosen and tested before use.
