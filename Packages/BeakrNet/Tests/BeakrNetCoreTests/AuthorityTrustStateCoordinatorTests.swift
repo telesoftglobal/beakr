@@ -1529,6 +1529,105 @@ struct AuthorityTrustStateCoordinatorTests {
         try replacement.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test")
     }
 
+    @Test("Witness challenge model rejects a forged request and challenge replay")
+    func witnessChallengeModel() async throws {
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let witnessID = UUID()
+        let transition = try ExperimentalIdentityTransition.issue(authority: authority, claims: .init(
+            version: 1, operationID: UUID(), networkID: network, environment: "test",
+            oldDigest: Data(SHA256.hash(data: Data("old".utf8))),
+            newDigest: Data(SHA256.hash(data: Data("new".utf8))), oldGeneration: 0, newGeneration: 1))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let digest = Data(SHA256.hash(data: try encoder.encode(transition)))
+        let gate = ExperimentalWitnessChallengeGate(expectedKey: authority.publicKeyRepresentation,
+            witnessID: witnessID, networkID: network, environment: "test",
+            baselineDigest: transition.claims.oldDigest, baselineGeneration: 0)
+        let challenge = await gate.issue()
+        let claims = ExperimentalWitnessRequest.Claims(version: 1, witnessID: witnessID, networkID: network,
+            environment: "test", challenge: challenge, operationID: transition.claims.operationID, transitionDigest: digest)
+        let request = try ExperimentalWitnessRequest.issue(authority: authority, claims: claims)
+        let forged = try ExperimentalWitnessRequest.issue(authority: CredentialAuthority(), claims: claims)
+        await #expect(throws: (any Error).self) {
+            try await gate.verifyAndAdmit(forged, transition: transition)
+        }
+        let wrongWitness = try ExperimentalWitnessRequest.issue(authority: authority, claims: .init(
+            version: 1, witnessID: UUID(), networkID: network, environment: "test", challenge: challenge,
+            operationID: transition.claims.operationID, transitionDigest: digest))
+        await #expect(throws: (any Error).self) {
+            try await gate.verifyAndAdmit(wrongWitness, transition: transition)
+        }
+        let badTransition = try ExperimentalIdentityTransition.issue(authority: CredentialAuthority(), claims: transition.claims)
+        let badDigest = Data(SHA256.hash(data: try encoder.encode(badTransition)))
+        let signedBadRequest = try ExperimentalWitnessRequest.issue(authority: authority, claims: .init(
+            version: 1, witnessID: witnessID, networkID: network, environment: "test", challenge: challenge,
+            operationID: badTransition.claims.operationID, transitionDigest: badDigest))
+        await #expect(throws: (any Error).self) {
+            try await gate.verifyAndAdmit(signedBadRequest, transition: badTransition)
+        }
+        try await gate.verifyAndAdmit(request, transition: transition)
+        await #expect(throws: ExperimentalWitnessChallengeGate.Failure.self) {
+            try await gate.verifyAndAdmit(request, transition: transition)
+        }
+        let fresh = await gate.issue()
+        let conflicting = try ExperimentalIdentityTransition.issue(authority: authority, claims: .init(
+            version: 1, operationID: UUID(), networkID: network, environment: "test",
+            oldDigest: transition.claims.oldDigest, newDigest: Data(SHA256.hash(data: Data("other".utf8))),
+            oldGeneration: 0, newGeneration: 1))
+        let conflictingRequest = try ExperimentalWitnessRequest.issue(authority: authority, claims: .init(
+            version: 1, witnessID: witnessID, networkID: network, environment: "test", challenge: fresh,
+            operationID: conflicting.claims.operationID,
+            transitionDigest: Data(SHA256.hash(data: try encoder.encode(conflicting)))))
+        await #expect(throws: ExperimentalWitnessChallengeGate.Failure.self) {
+            try await gate.verifyAndAdmit(conflictingRequest, transition: conflicting)
+        }
+        let retry = try ExperimentalWitnessRequest.issue(authority: authority, claims: .init(
+            version: 1, witnessID: witnessID, networkID: network, environment: "test", challenge: fresh,
+            operationID: transition.claims.operationID, transitionDigest: digest))
+        try await gate.verifyAndAdmit(retry, transition: transition)
+    }
+
+    @Test("Authenticated witness admission serializes competing requests")
+    func witnessChallengeConcurrency() async throws {
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let witnessID = UUID()
+        let oldDigest = Data(SHA256.hash(data: Data("old".utf8)))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        func transition(_ value: String) throws -> ExperimentalIdentityTransition {
+            try ExperimentalIdentityTransition.issue(authority: authority, claims: .init(
+                version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: oldDigest,
+                newDigest: Data(SHA256.hash(data: Data(value.utf8))), oldGeneration: 0, newGeneration: 1))
+        }
+        func request(_ transition: ExperimentalIdentityTransition, challenge: UUID) throws -> ExperimentalWitnessRequest {
+            try ExperimentalWitnessRequest.issue(authority: authority, claims: .init(
+                version: 1, witnessID: witnessID, networkID: network, environment: "test", challenge: challenge,
+                operationID: transition.claims.operationID,
+                transitionDigest: Data(SHA256.hash(data: try encoder.encode(transition)))))
+        }
+        let first = try transition("first")
+        let second = try transition("second")
+        let sharedGate = ExperimentalWitnessChallengeGate(expectedKey: authority.publicKeyRepresentation,
+            witnessID: witnessID, networkID: network, environment: "test", baselineDigest: oldDigest, baselineGeneration: 0)
+        let shared = await sharedGate.issue()
+        let sameRequest = try request(first, challenge: shared)
+        async let sameA: Void? = try? sharedGate.verifyAndAdmit(sameRequest, transition: first)
+        async let sameB: Void? = try? sharedGate.verifyAndAdmit(sameRequest, transition: first)
+        let sameResults = await (sameA, sameB)
+        #expect((sameResults.0 == nil) != (sameResults.1 == nil))
+
+        let competingGate = ExperimentalWitnessChallengeGate(expectedKey: authority.publicKeyRepresentation,
+            witnessID: witnessID, networkID: network, environment: "test", baselineDigest: oldDigest, baselineGeneration: 0)
+        let firstRequest = try await request(first, challenge: competingGate.issue())
+        let secondRequest = try await request(second, challenge: competingGate.issue())
+        async let firstResult: Void? = try? competingGate.verifyAndAdmit(firstRequest, transition: first)
+        async let secondResult: Void? = try? competingGate.verifyAndAdmit(secondRequest, transition: second)
+        let competingResults = await (firstResult, secondResult)
+        #expect((competingResults.0 == nil) != (competingResults.1 == nil))
+    }
+
     @Test("A modeled witness admits only one competing successor")
     func witnessCompetingSuccessorsModel() async throws {
         let authority = CredentialAuthority()

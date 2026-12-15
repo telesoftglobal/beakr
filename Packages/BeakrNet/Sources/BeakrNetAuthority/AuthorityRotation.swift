@@ -128,6 +128,84 @@ actor ExperimentalIdentityWitness {
     }
 }
 
+/// In-memory authentication experiment; challenges do not survive restart.
+struct ExperimentalWitnessRequest: Codable, Sendable {
+    struct Claims: Codable, Sendable {
+        let version: Int
+        let witnessID: UUID
+        let networkID: NetworkID
+        let environment: String
+        let challenge: UUID
+        let operationID: UUID
+        let transitionDigest: Data
+    }
+    let claims: Claims
+    let signature: Data
+
+    static func issue(authority: CredentialAuthority, claims: Claims) throws -> Self {
+        let key = try P256.Signing.PrivateKey(rawRepresentation: authority.privateKeyRepresentation)
+        return Self(claims: claims, signature: try key.signature(for: transcript(claims)).derRepresentation)
+    }
+
+    func verify(expectedKey: Data, witnessID: UUID, networkID: NetworkID, environment: String,
+                transition: ExperimentalIdentityTransition) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let digest = Data(SHA256.hash(data: try encoder.encode(transition)))
+        guard claims.version == 1, claims.witnessID == witnessID, claims.networkID == networkID,
+              claims.environment == environment, claims.operationID == transition.claims.operationID,
+              claims.transitionDigest == digest,
+              let key = try? P256.Signing.PublicKey(x963Representation: expectedKey),
+              let signature = try? P256.Signing.ECDSASignature(derRepresentation: signature),
+              key.isValidSignature(signature, for: try Self.transcript(claims)) else {
+            throw ExperimentalAuthorityIdentity.Failure.invalid
+        }
+    }
+
+    private static func transcript(_ claims: Claims) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return Data("beakr.experimental.witness-request.v1\n".utf8) + (try encoder.encode(claims))
+    }
+}
+
+actor ExperimentalWitnessChallengeGate {
+    enum Failure: Error { case unknownChallenge, conflict }
+    private var issued = Set<UUID>()
+    private let expectedKey: Data
+    private let witnessID: UUID
+    private let networkID: NetworkID
+    private let environment: String
+    private let baselineDigest: Data
+    private let baselineGeneration: UInt64
+    private var pending: (operationID: UUID, digest: Data)?
+    init(expectedKey: Data, witnessID: UUID, networkID: NetworkID, environment: String,
+         baselineDigest: Data, baselineGeneration: UInt64) {
+        self.expectedKey = expectedKey; self.witnessID = witnessID
+        self.networkID = networkID; self.environment = environment
+        self.baselineDigest = baselineDigest; self.baselineGeneration = baselineGeneration
+    }
+    func issue() -> UUID {
+        let challenge = UUID()
+        issued.insert(challenge)
+        return challenge
+    }
+    func verifyAndAdmit(_ request: ExperimentalWitnessRequest, transition: ExperimentalIdentityTransition) throws {
+        guard issued.contains(request.claims.challenge) else { throw Failure.unknownChallenge }
+        try request.verify(expectedKey: expectedKey, witnessID: witnessID, networkID: networkID,
+                           environment: environment, transition: transition)
+        try transition.verify(expectedKey: expectedKey, networkID: networkID, environment: environment,
+                              oldDigest: baselineDigest, oldGeneration: baselineGeneration)
+        if let pending {
+            guard pending.operationID == transition.claims.operationID,
+                  pending.digest == transition.claims.newDigest else { throw Failure.conflict }
+        } else {
+            pending = (transition.claims.operationID, transition.claims.newDigest)
+        }
+        issued.remove(request.claims.challenge)
+    }
+}
+
 /// File experiment only. The caller supplies a trusted baseline and must
 /// coordinate access and provide any required durability guarantees.
 enum ExperimentalIdentityFiles {
