@@ -1064,6 +1064,85 @@ struct AuthorityTrustStateCoordinatorTests {
         #expect(await reopened.membershipSnapshot().claims.networkDisplayName == "Owned")
     }
 
+    @Test("Experimental authority identity rejects altered or unexpected claims")
+    func experimentalAuthorityIdentityValidation() throws {
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let identity = try ExperimentalAuthorityIdentity.issue(authority: authority, networkID: network, environment: "test")
+        let encoded = try JSONEncoder().encode(identity)
+        let decoded = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: encoded)
+        try decoded.verify(expectedKey: authority.publicKeyRepresentation, networkID: network, environment: "test")
+        #expect(throws: (any Error).self) {
+            try decoded.verify(expectedKey: authority.publicKeyRepresentation, networkID: NetworkID(), environment: "test")
+        }
+        #expect(throws: (any Error).self) {
+            try decoded.verify(expectedKey: authority.publicKeyRepresentation, networkID: network, environment: "other")
+        }
+        #expect(throws: (any Error).self) {
+            try decoded.verify(expectedKey: CredentialAuthority().publicKeyRepresentation, networkID: network, environment: "test")
+        }
+        let changed = ExperimentalAuthorityIdentity(
+            claims: .init(version: 1, networkID: network, environment: "other", publicKey: authority.publicKeyRepresentation),
+            signature: identity.signature
+        )
+        #expect(throws: (any Error).self) {
+            try changed.verify(expectedKey: authority.publicKeyRepresentation, networkID: network, environment: "other")
+        }
+        let otherNetwork = NetworkID()
+        let changedNetwork = ExperimentalAuthorityIdentity(
+            claims: .init(version: 1, networkID: otherNetwork, environment: "test", publicKey: authority.publicKeyRepresentation),
+            signature: identity.signature
+        )
+        #expect(throws: (any Error).self) {
+            try changedNetwork.verify(expectedKey: authority.publicKeyRepresentation, networkID: otherNetwork, environment: "test")
+        }
+        let otherKey = CredentialAuthority().publicKeyRepresentation
+        let changedKey = ExperimentalAuthorityIdentity(
+            claims: .init(version: 1, networkID: network, environment: "test", publicKey: otherKey),
+            signature: identity.signature
+        )
+        #expect(throws: (any Error).self) {
+            try changedKey.verify(expectedKey: otherKey, networkID: network, environment: "test")
+        }
+        let unsupported = ExperimentalAuthorityIdentity(
+            claims: .init(version: 2, networkID: network, environment: "test", publicKey: authority.publicKeyRepresentation),
+            signature: identity.signature
+        )
+        #expect(throws: (any Error).self) {
+            try unsupported.verify(expectedKey: authority.publicKeyRepresentation, networkID: network, environment: "test")
+        }
+    }
+
+    @Test("Empty authority ledger binds network but not environment")
+    func emptyAuthorityLocationEnvironmentCharacterization() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let location = AuthorityOwnershipLocation(authoritiesRoot: root, profileID: NetworkProfileID())
+        try FileManager.default.createDirectory(at: location.bundleURL, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let now = Date(timeIntervalSince1970: 2_000_000_000)
+        let ledgerURL = location.bundleURL.appendingPathComponent(NetworkBootstrap.trustLedgerFilename)
+
+        func initialize() async throws {
+            _ = try await AuthorityTrustStateCoordinator.openExclusively(
+                authority: authority, networkID: network, environment: "test", location: location, now: now
+            )
+        }
+        try await initialize()
+        let original = try Data(contentsOf: ledgerURL)
+        await #expect(throws: (any Error).self) {
+            _ = try await AuthorityTrustStateCoordinator.openExclusively(
+                authority: authority, networkID: NetworkID(), environment: "test", location: location, now: now
+            )
+        }
+        #expect(try Data(contentsOf: ledgerURL) == original)
+        _ = try await AuthorityTrustStateCoordinator.openExclusively(
+            authority: authority, networkID: network, environment: "different", location: location, now: now
+        )
+        #expect(try Data(contentsOf: ledgerURL) == original)
+    }
+
     @Test("Replacing the authorities root permits another lease")
     func authorityLocationRootReplacementCharacterization() throws {
         let parent = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

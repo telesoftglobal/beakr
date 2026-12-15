@@ -2,6 +2,43 @@ import CryptoKit
 import Foundation
 import BeakrNetCore
 
+/// Unintegrated experiment; callers must independently trust the expected key,
+/// network and environment. A signature alone does not establish freshness.
+struct ExperimentalAuthorityIdentity: Codable, Sendable {
+    struct Claims: Codable, Sendable {
+        let version: Int
+        let networkID: NetworkID
+        let environment: String
+        let publicKey: Data
+    }
+    let claims: Claims
+    let signature: Data
+
+    static func issue(authority: CredentialAuthority, networkID: NetworkID, environment: String) throws -> Self {
+        guard !environment.isEmpty else { throw Failure.invalid }
+        let claims = Claims(version: 1, networkID: networkID, environment: environment,
+                            publicKey: authority.publicKeyRepresentation)
+        let key = try P256.Signing.PrivateKey(rawRepresentation: authority.privateKeyRepresentation)
+        return Self(claims: claims, signature: try key.signature(for: transcript(claims)).derRepresentation)
+    }
+
+    func verify(expectedKey: Data, networkID: NetworkID, environment: String) throws {
+        guard claims.version == 1, !environment.isEmpty, claims.networkID == networkID,
+              claims.environment == environment, claims.publicKey == expectedKey,
+              let key = try? P256.Signing.PublicKey(x963Representation: expectedKey),
+              let signature = try? P256.Signing.ECDSASignature(derRepresentation: signature),
+              key.isValidSignature(signature, for: try Self.transcript(claims)) else { throw Failure.invalid }
+    }
+
+    private static func transcript(_ claims: Claims) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        return Data("beakr.experimental.authority-identity.v1\n".utf8) + (try encoder.encode(claims))
+    }
+
+    enum Failure: Error { case invalid }
+}
+
 public struct AuthorityRotationStatement: Codable, Equatable, Sendable {
     public static let currentVersion = 1
 
