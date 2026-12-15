@@ -1419,9 +1419,17 @@ struct AuthorityTrustStateCoordinatorTests {
 
             let transactionRoot = root.appendingPathComponent("transaction", isDirectory: true)
             try FileManager.default.createDirectory(at: transactionRoot, withIntermediateDirectories: true)
-            func transactionInput(_ challenge: UUID, _ candidate: ExperimentalIdentityTransition) throws -> URL {
+            let transactionWitnessID = UUID()
+            func transactionInput(_ challenge: UUID, _ candidate: ExperimentalIdentityTransition,
+                                  signer: CredentialAuthority? = nil) throws -> URL {
+                let transitionEncoder = JSONEncoder()
+                transitionEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+                let request = try ExperimentalWitnessRequest.issue(authority: signer ?? oldAuthority, claims: .init(
+                    version: 1, witnessID: transactionWitnessID, networkID: network, environment: "test",
+                    challenge: challenge, operationID: candidate.claims.operationID,
+                    transitionDigest: Data(SHA256.hash(data: try transitionEncoder.encode(candidate)))))
                 let input = ExperimentalIdentityProcessFixture.Input(
-                    directory: transactionRoot, identity: Data(challenge.uuidString.utf8),
+                    directory: transactionRoot, identity: try encoder.encode(request),
                     transition: try encoder.encode(candidate), oldDigest: oldDigest, newDigest: candidate.claims.newDigest,
                     oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
                     networkID: network, environment: "test", generation: 0)
@@ -1465,6 +1473,19 @@ struct AuthorityTrustStateCoordinatorTests {
             #expect(try runTransaction("transaction-issue", conflictInput) == 0)
             #expect(try runTransaction("transaction-admit", conflictInput) == 1)
             #expect(try runTransaction("transaction-admit", conflictRetry) == 0)
+            let forgedChallenge = UUID()
+            let forgedRequest = try transactionInput(forgedChallenge, transition, signer: CredentialAuthority())
+            let validRequest = try transactionInput(forgedChallenge, transition)
+            #expect(try runTransaction("transaction-issue", validRequest) == 0)
+            #expect(try runTransaction("transaction-admit", forgedRequest) == 1)
+            #expect(try runTransaction("transaction-admit", validRequest) == 0)
+            let forgedTransition = try ExperimentalIdentityTransition.issue(authority: CredentialAuthority(), claims: transition.claims)
+            let transitionChallenge = UUID()
+            let forgedTransitionInput = try transactionInput(transitionChallenge, forgedTransition)
+            let validTransitionInput = try transactionInput(transitionChallenge, transition)
+            #expect(try runTransaction("transaction-issue", validTransitionInput) == 0)
+            #expect(try runTransaction("transaction-admit", forgedTransitionInput) == 1)
+            #expect(try runTransaction("transaction-admit", validTransitionInput) == 0)
             let raceInput = try transactionInput(UUID(), transition)
             #expect(try runTransaction("transaction-issue", raceInput) == 0)
             let racer1 = try witnessProcess("transaction-admit", input: raceInput)

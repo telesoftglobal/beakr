@@ -307,6 +307,15 @@ package enum ExperimentalIdentityProcessFixture {
         var lastKey: Data?
     }
 
+    private struct TransactionEnrollment: Codable {
+        let witnessID: UUID
+        let networkID: NetworkID
+        let environment: String
+        let authorityKey: Data
+        let baselineDigest: Data
+        let baselineGeneration: UInt64
+    }
+
     /// Disposable local model; the caller creates an empty, private directory.
     package static func initializeWitness(_ input: Input) throws {
         let state = WitnessState(oldDigest: input.oldDigest, generation: input.generation,
@@ -371,11 +380,9 @@ package enum ExperimentalIdentityProcessFixture {
                                              beforeCommit: () throws -> Void = {},
                                              afterCommit: () throws -> Void = {}) throws {
         enum Failure: Error { case database, invalidInput, conflict }
-        guard let challengeText = String(data: input.identity, encoding: .utf8),
-              let challenge = UUID(uuidString: challengeText) else { throw Failure.invalidInput }
+        let request = try JSONDecoder().decode(ExperimentalWitnessRequest.self, from: input.identity)
+        let challenge = request.claims.challenge
         let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
-        try transition.verify(expectedKey: input.oldKey, networkID: input.networkID, environment: input.environment,
-                              oldDigest: input.oldDigest, oldGeneration: input.generation)
         var database: OpaquePointer?
         guard sqlite3_open(input.directory.appendingPathComponent("challenge-fixture.sqlite").path, &database) == SQLITE_OK,
               let database else { if let database { sqlite3_close(database) }; throw Failure.database }
@@ -391,12 +398,23 @@ package enum ExperimentalIdentityProcessFixture {
             guard sqlite3_step(statement) == SQLITE_ROW else { throw Failure.database }
             return sqlite3_column_int64(statement, 0)
         }
+        func textValue(_ sql: String) throws -> String {
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(database, sql, -1, &statement, nil) == SQLITE_OK, let statement else { throw Failure.database }
+            defer { sqlite3_finalize(statement) }
+            guard sqlite3_step(statement) == SQLITE_ROW, let value = sqlite3_column_text(statement, 0) else { throw Failure.database }
+            return String(cString: value)
+        }
         // UUIDs and hex digests are canonical alphabets, not arbitrary SQL input.
         let challengeID = challenge.uuidString.lowercased()
         let operation = transition.claims.operationID.uuidString.lowercased()
         let digest = transition.claims.newDigest.map { String(format: "%02x", $0) }.joined()
         if mode == "init" {
-            try execute("CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL)")
+            let enrollment = TransactionEnrollment(witnessID: request.claims.witnessID, networkID: input.networkID,
+                environment: input.environment, authorityKey: input.oldKey,
+                baselineDigest: input.oldDigest, baselineGeneration: input.generation)
+            let encoded = try JSONEncoder().encode(enrollment).base64EncodedString()
+            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); INSERT INTO enrollment VALUES ('\(encoded)')")
             return
         }
         if mode == "issue" {
@@ -404,6 +422,13 @@ package enum ExperimentalIdentityProcessFixture {
             return
         }
         guard mode == "admit" else { throw Failure.invalidInput }
+        guard let enrollmentData = Data(base64Encoded: try textValue("SELECT value FROM enrollment LIMIT 1")) else { throw Failure.invalidInput }
+        let enrollment = try JSONDecoder().decode(TransactionEnrollment.self, from: enrollmentData)
+        try request.verify(expectedKey: enrollment.authorityKey, witnessID: enrollment.witnessID,
+                           networkID: enrollment.networkID, environment: enrollment.environment, transition: transition)
+        try transition.verify(expectedKey: enrollment.authorityKey, networkID: enrollment.networkID,
+                              environment: enrollment.environment, oldDigest: enrollment.baselineDigest,
+                              oldGeneration: enrollment.baselineGeneration)
         try execute("BEGIN IMMEDIATE")
         var committed = false
         defer { if !committed { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
