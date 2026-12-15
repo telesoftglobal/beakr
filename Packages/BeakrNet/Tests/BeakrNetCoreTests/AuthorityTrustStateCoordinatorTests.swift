@@ -906,6 +906,7 @@ struct AuthorityTrustStateCoordinatorTests {
         let lock = AuthorityLedgerLease.lockURL(authoritiesRoot: root, profileID: profile)
         let authority = CredentialAuthority()
         let network = NetworkID()
+        weak var observedCoordinator: AuthorityTrustStateCoordinator?
 
         func attemptChild() throws -> Int32 {
             let child = Process()
@@ -921,12 +922,18 @@ struct AuthorityTrustStateCoordinatorTests {
                 authority: authority, networkID: network, environment: "test",
                 ledgerURL: ledger, lockURL: lock, now: now
             )
+            observedCoordinator = owner
             #expect(try attemptChild() == 2)
             try await owner.renameNetwork(to: "Updated", now: now)
             #expect(try attemptChild() == 2)
             #expect(await owner.membershipSnapshot().claims.networkDisplayName == "Updated")
         }
         try await useCoordinator()
+        for _ in 0..<200 {
+            if observedCoordinator == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(observedCoordinator == nil)
         #expect(try attemptChild() == 0)
         let reopened = try await AuthorityTrustStateCoordinator.openExclusively(
             authority: authority, networkID: network, environment: "test",
@@ -949,9 +956,11 @@ struct AuthorityTrustStateCoordinatorTests {
         let alias = root.deletingLastPathComponent().appendingPathComponent(UUID().uuidString)
         try FileManager.default.createSymbolicLink(at: alias, withDestinationURL: root)
         defer { try? FileManager.default.removeItem(at: alias) }
+        weak var observedCoordinator: AuthorityTrustStateCoordinator?
         func holdCoordinator() async throws {
             let owner = try await AuthorityTrustStateCoordinator.openExclusively(authority: authority,
                 networkID: network, environment: "test", ledgerURL: path, lockURL: lockURL, now: now)
+            observedCoordinator = owner
             // Rotation promotes a new ledger inode at this path. The separate
             // lock inode must remain held across an atomic file replacement.
             let ledgerBytes = try Data(contentsOf: path)
@@ -964,9 +973,14 @@ struct AuthorityTrustStateCoordinatorTests {
             #expect(await owner.membershipSnapshot().claims.records.isEmpty)
         }
         try await holdCoordinator()
+        for _ in 0..<200 {
+            if observedCoordinator == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(observedCoordinator == nil)
         // A failed open must release its lease so the correct authority can
         // subsequently open the same untouched ledger.
-        await #expect(throws: (any Error).self) {
+        await #expect(throws: RevocationVerificationError.wrongIssuer) {
             try await AuthorityTrustStateCoordinator.openExclusively(authority: CredentialAuthority(),
                 networkID: network, environment: "test", ledgerURL: path, lockURL: lockURL, now: now)
         }
@@ -1045,11 +1059,13 @@ struct AuthorityTrustStateCoordinatorTests {
         let authority = CredentialAuthority()
         let network = NetworkID()
         let now = Date(timeIntervalSince1970: 2_000_000_000)
+        weak var observedCoordinator: AuthorityTrustStateCoordinator?
 
         func useOwner() async throws {
             let owner = try await AuthorityTrustStateCoordinator.openExclusively(
                 authority: authority, networkID: network, environment: "test", location: location, now: now
             )
+            observedCoordinator = owner
             await #expect(throws: AuthorityLedgerLease.Failure.alreadyOwned) {
                 _ = try await AuthorityTrustStateCoordinator.openExclusively(
                     authority: authority, networkID: network, environment: "test", location: location, now: now
@@ -1058,6 +1074,11 @@ struct AuthorityTrustStateCoordinatorTests {
             try await owner.renameNetwork(to: "Owned", now: now)
         }
         try await useOwner()
+        for _ in 0..<200 {
+            if observedCoordinator == nil { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try #require(observedCoordinator == nil)
         let reopened = try await AuthorityTrustStateCoordinator.openExclusively(
             authority: authority, networkID: network, environment: "test", location: location, now: now
         )
@@ -1487,6 +1508,19 @@ struct AuthorityTrustStateCoordinatorTests {
             #expect(try runTransaction("transaction-issue", validTransitionInput) == 0)
             #expect(try runTransaction("transaction-admit", forgedTransitionInput) == 1)
             #expect(try runTransaction("transaction-admit", validTransitionInput) == 0)
+            let raceInput = try transactionInput(UUID(), transition)
+            #expect(try runTransaction("transaction-issue", raceInput) == 0)
+            let racer1 = try witnessProcess("transaction-admit", input: raceInput)
+            let racer2 = try witnessProcess("transaction-admit", input: raceInput)
+            racer1.waitUntilExit()
+            racer2.waitUntilExit()
+            #expect((racer1.terminationStatus == 0) != (racer2.terminationStatus == 0))
+
+            let unobservedChallenge = UUID()
+            let unobservedIssue = try transactionInput(unobservedChallenge, transition, now: 0, expires: 1_000)
+            let unobservedEarlier = try transactionInput(unobservedChallenge, transition, now: 999, expires: 1_000)
+            let unobservedAtExpiry = try transactionInput(unobservedChallenge, transition, now: 1_000, expires: 1_000)
+            #expect(try runTransaction("transaction-issue", unobservedIssue) == 0)
             let expiryChallenge = UUID()
             let issueExpiry = try transactionInput(expiryChallenge, transition, now: 0, expires: 1_000)
             let atExpiry = try transactionInput(expiryChallenge, transition, now: 1_000, expires: 1_000)
@@ -1497,19 +1531,16 @@ struct AuthorityTrustStateCoordinatorTests {
             // merely by supplying an earlier synthetic time.
             #expect(try runTransaction("transaction-admit", beforeExpiry) == 1)
             #expect(try runTransaction("transaction-admit", issueExpiry) == 1)
+            // A committed later observation blocks clock rollback even for a
+            // different challenge whose expiry has not yet been observed.
+            #expect(try runTransaction("transaction-admit", unobservedEarlier) == 1)
+            #expect(try runTransaction("transaction-admit", unobservedAtExpiry) == 1)
             let usableChallenge = UUID()
-            let usableIssue = try transactionInput(usableChallenge, transition, now: 0, expires: 1_000)
-            let usableBeforeExpiry = try transactionInput(usableChallenge, transition, now: 999, expires: 1_000)
+            let usableIssue = try transactionInput(usableChallenge, transition, now: 1_000, expires: 2_000)
+            let usableBeforeExpiry = try transactionInput(usableChallenge, transition, now: 1_999, expires: 2_000)
             #expect(try runTransaction("transaction-issue", usableIssue) == 0)
             #expect(try runTransaction("transaction-admit", usableBeforeExpiry) == 0)
             #expect(try runTransaction("transaction-admit", usableIssue) == 1)
-            let raceInput = try transactionInput(UUID(), transition)
-            #expect(try runTransaction("transaction-issue", raceInput) == 0)
-            let racer1 = try witnessProcess("transaction-admit", input: raceInput)
-            let racer2 = try witnessProcess("transaction-admit", input: raceInput)
-            racer1.waitUntilExit()
-            racer2.waitUntilExit()
-            #expect((racer1.terminationStatus == 0) != (racer2.terminationStatus == 0))
 
             // The enrollment writer holds the transaction while an admission
             // starts. The admission must verify against the committed new key.
@@ -1881,8 +1912,8 @@ struct AuthorityTrustStateCoordinatorTests {
             guard Data(SHA256.hash(data: bytes)) == baseline else { throw FixtureError.changedRecord }
             let identity = try JSONDecoder().decode(ExperimentalAuthorityIdentity.self, from: bytes)
             try identity.verify(expectedKey: authority.publicKeyRepresentation, networkID: network, environment: "test")
-            _ = try await AuthorityTrustStateCoordinator.openExclusively(
-                authority: authority, networkID: network, environment: "test", location: location, now: now
+            _ = try await AuthorityTrustStateCoordinator.open(
+                authority: authority, networkID: network, environment: "test", ledgerURL: ledgerURL, now: now
             )
         }
 
@@ -1915,20 +1946,20 @@ struct AuthorityTrustStateCoordinatorTests {
         let ledgerURL = location.bundleURL.appendingPathComponent(NetworkBootstrap.trustLedgerFilename)
 
         func initialize() async throws {
-            _ = try await AuthorityTrustStateCoordinator.openExclusively(
-                authority: authority, networkID: network, environment: "test", location: location, now: now
+            _ = try await AuthorityTrustStateCoordinator.open(
+                authority: authority, networkID: network, environment: "test", ledgerURL: ledgerURL, now: now
             )
         }
         try await initialize()
         let original = try Data(contentsOf: ledgerURL)
-        await #expect(throws: (any Error).self) {
-            _ = try await AuthorityTrustStateCoordinator.openExclusively(
-                authority: authority, networkID: NetworkID(), environment: "test", location: location, now: now
+        await #expect(throws: ProfileMembershipVerificationError.wrongNetwork) {
+            _ = try await AuthorityTrustStateCoordinator.open(
+                authority: authority, networkID: NetworkID(), environment: "test", ledgerURL: ledgerURL, now: now
             )
         }
         #expect(try Data(contentsOf: ledgerURL) == original)
-        _ = try await AuthorityTrustStateCoordinator.openExclusively(
-            authority: authority, networkID: network, environment: "different", location: location, now: now
+        _ = try await AuthorityTrustStateCoordinator.open(
+            authority: authority, networkID: network, environment: "different", ledgerURL: ledgerURL, now: now
         )
         #expect(try Data(contentsOf: ledgerURL) == original)
     }

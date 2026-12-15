@@ -149,8 +149,13 @@ public actor AuthorityTrustStateCoordinator: CertificateEnrollmentMembershipPubl
         networkDisplayName: String = "Network", ledgerURL: URL, lockURL: URL, now: Date = Date()
     ) async throws -> AuthorityTrustStateCoordinator {
         let lease = try AuthorityLedgerLease(lockURL: lockURL)
-        return try await openImpl(authority: authority, networkID: networkID, environment: environment,
-            networkDisplayName: networkDisplayName, ledgerURL: ledgerURL, now: now, ownershipLease: lease)
+        do {
+            return try await openImpl(authority: authority, networkID: networkID, environment: environment,
+                networkDisplayName: networkDisplayName, ledgerURL: ledgerURL, now: now, ownershipLease: lease)
+        } catch {
+            lease.unlockScopedLease()
+            throw error
+        }
     }
 
     private static func openImpl(

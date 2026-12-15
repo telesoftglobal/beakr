@@ -418,12 +418,19 @@ package enum ExperimentalIdentityProcessFixture {
                 environment: input.environment, authorityKey: input.oldKey,
                 baselineDigest: input.oldDigest, baselineGeneration: input.generation)
             let encoded = try JSONEncoder().encode(enrollment).base64EncodedString()
-            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL, expires INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); INSERT INTO enrollment VALUES ('\(encoded)')")
+            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL, expires INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), observed INTEGER NOT NULL); INSERT INTO enrollment VALUES ('\(encoded)'); INSERT INTO clock VALUES (1, \(input.nowMilliseconds))")
             return
         }
         if mode == "issue" {
             guard input.expiresAtMilliseconds > input.nowMilliseconds else { throw Failure.invalidInput }
+            try execute("BEGIN IMMEDIATE")
+            var issued = false
+            defer { if !issued { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+            guard input.nowMilliseconds >= (try scalar("SELECT observed FROM clock WHERE singleton=1")) else { throw Failure.conflict }
+            try execute("UPDATE clock SET observed=\(input.nowMilliseconds) WHERE singleton=1")
             try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0, \(input.expiresAtMilliseconds))")
+            try execute("COMMIT")
+            issued = true
             return
         }
         guard mode == "admit" || mode == "replace-enrollment" else { throw Failure.invalidInput }
@@ -450,6 +457,8 @@ package enum ExperimentalIdentityProcessFixture {
         try transition.verify(expectedKey: enrollment.authorityKey, networkID: enrollment.networkID,
                               environment: enrollment.environment, oldDigest: enrollment.baselineDigest,
                               oldGeneration: enrollment.baselineGeneration)
+        guard input.nowMilliseconds >= (try scalar("SELECT observed FROM clock WHERE singleton=1")) else { throw Failure.conflict }
+        try execute("UPDATE clock SET observed=\(input.nowMilliseconds) WHERE singleton=1")
         try execute("UPDATE challenges SET used=2 WHERE id='\(challengeID)' AND used=0 AND expires <= \(input.nowMilliseconds)")
         if sqlite3_changes(database) == 1 {
             try execute("COMMIT")

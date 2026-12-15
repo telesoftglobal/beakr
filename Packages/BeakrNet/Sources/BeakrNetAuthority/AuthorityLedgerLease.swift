@@ -66,6 +66,11 @@ final class AuthorityLedgerLease: Sendable {
         // Keep the lock file: unlinking can create two independently locked inodes.
         Darwin.close(descriptor)
     }
+
+    /// Used when a scope ends or an exclusive open fails before returning an owner.
+    func unlockScopedLease() {
+        _ = flock(descriptor, LOCK_UN)
+    }
 }
 
 /// Experimental ownership boundary for cooperating device trust writers.
@@ -82,7 +87,8 @@ enum CredentialTrustMutationLease {
     static func withLease<T>(lockRoot: URL, profileID: NetworkProfileID,
                              _ operation: () throws -> T) throws -> T {
         let lease = try AuthorityLedgerLease(lockURL: lockURL(lockRoot: lockRoot, profileID: profileID))
-        return try withExtendedLifetime(lease) { try operation() }
+        defer { lease.unlockScopedLease() }
+        return try operation()
     }
 
     /// Cancellation does not release ownership until the operation has actually
@@ -91,7 +97,7 @@ enum CredentialTrustMutationLease {
                                              _ operation: @Sendable () async throws -> T) async throws -> T {
         try Task.checkCancellation()
         let lease = try AuthorityLedgerLease(lockURL: lockURL(lockRoot: lockRoot, profileID: profileID))
-        defer { withExtendedLifetime(lease) {} }
+        defer { lease.unlockScopedLease() }
         try Task.checkCancellation()
         return try await operation()
     }
