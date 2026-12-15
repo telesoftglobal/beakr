@@ -218,13 +218,17 @@ package enum ExperimentalIdentityProcessFixture {
     private struct WitnessState: Codable {
         let oldDigest: Data
         let generation: UInt64
+        let authorityKey: Data
+        let networkID: NetworkID
+        let environment: String
         var operationID: UUID?
         var successorDigest: Data?
     }
 
     /// Disposable local model; the caller creates an empty, private directory.
     package static func initializeWitness(_ input: Input) throws {
-        let state = WitnessState(oldDigest: input.oldDigest, generation: input.generation)
+        let state = WitnessState(oldDigest: input.oldDigest, generation: input.generation,
+                                 authorityKey: input.oldKey, networkID: input.networkID, environment: input.environment)
         try JSONEncoder().encode(state).write(to: input.directory.appendingPathComponent("witness.json"),
                                               options: .withoutOverwriting)
     }
@@ -236,7 +240,7 @@ package enum ExperimentalIdentityProcessFixture {
         let stateURL = input.directory.appendingPathComponent("witness.json")
         var state = try JSONDecoder().decode(WitnessState.self, from: Data(contentsOf: stateURL))
         let transition = try JSONDecoder().decode(ExperimentalIdentityTransition.self, from: input.transition)
-        try transition.verify(expectedKey: input.oldKey, networkID: input.networkID, environment: input.environment,
+        try transition.verify(expectedKey: state.authorityKey, networkID: state.networkID, environment: state.environment,
                               oldDigest: state.oldDigest, oldGeneration: state.generation)
         if let operation = state.operationID {
             guard operation == transition.claims.operationID, state.successorDigest == transition.claims.newDigest else {

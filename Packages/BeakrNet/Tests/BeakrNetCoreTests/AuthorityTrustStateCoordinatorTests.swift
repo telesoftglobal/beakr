@@ -1310,6 +1310,26 @@ struct AuthorityTrustStateCoordinatorTests {
             let initializer = try witnessProcess("witness-init", input: firstURL)
             initializer.waitUntilExit()
             #expect(initializer.terminationStatus == 0)
+            let witnessStateURL = witnessRoot.appendingPathComponent("witness.json")
+            let initialState = try Data(contentsOf: witnessStateURL)
+            let duplicateInitializer = try witnessProcess("witness-init", input: rivalURL)
+            duplicateInitializer.waitUntilExit()
+            #expect(duplicateInitializer.terminationStatus == 1)
+            #expect(try Data(contentsOf: witnessStateURL) == initialState)
+            let attacker = CredentialAuthority()
+            let forged = try ExperimentalIdentityTransition.issue(authority: attacker, claims: .init(
+                version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: oldDigest,
+                newDigest: newDigest, oldGeneration: 0, newGeneration: 1))
+            let forgedInput = ExperimentalIdentityProcessFixture.Input(
+                directory: witnessRoot, identity: new, transition: try encoder.encode(forged),
+                oldDigest: oldDigest, newDigest: newDigest, oldKey: attacker.publicKeyRepresentation,
+                newKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test", generation: 0)
+            let forgedURL = root.appendingPathComponent("witness-forged.json")
+            try encoder.encode(forgedInput).write(to: forgedURL)
+            let forgedClient = try witnessProcess("witness-admit", input: forgedURL)
+            forgedClient.waitUntilExit()
+            #expect(forgedClient.terminationStatus == 1)
+            #expect(try Data(contentsOf: witnessStateURL) == initialState)
             try? FileManager.default.removeItem(at: readyURL)
             let stopped = try witnessProcess("witness-before", input: firstURL)
             defer { if stopped.isRunning { stopped.terminate(); stopped.waitUntilExit() } }
