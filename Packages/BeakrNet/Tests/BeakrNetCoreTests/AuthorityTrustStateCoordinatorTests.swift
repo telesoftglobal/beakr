@@ -1397,6 +1397,34 @@ struct AuthorityTrustStateCoordinatorTests {
         try replacement.verify(expectedKey: newAuthority.publicKeyRepresentation, networkID: network, environment: "test")
     }
 
+    @Test("A modeled witness admits only one competing successor")
+    func witnessCompetingSuccessorsModel() async throws {
+        let authority = CredentialAuthority()
+        let network = NetworkID()
+        let oldDigest = Data(SHA256.hash(data: Data("old".utf8)))
+        func transition(_ value: String) throws -> ExperimentalIdentityTransition {
+            try ExperimentalIdentityTransition.issue(authority: authority, claims: .init(
+                version: 1, operationID: UUID(), networkID: network, environment: "test", oldDigest: oldDigest,
+                newDigest: Data(SHA256.hash(data: Data(value.utf8))), oldGeneration: 0, newGeneration: 1))
+        }
+        let first = try transition("first")
+        let second = try transition("second")
+        let witness = ExperimentalIdentityWitness(expectedKey: authority.publicKeyRepresentation,
+            networkID: network, environment: "test", oldDigest: oldDigest, generation: 0)
+        async let firstResult: UUID? = try? witness.admit(first)
+        async let secondResult: UUID? = try? witness.admit(second)
+        let results = await (firstResult, secondResult)
+        #expect((results.0 == nil) != (results.1 == nil))
+        let winner = results.0 == nil ? second : first
+        let loser = results.0 == nil ? first : second
+        #expect(try await witness.admit(winner) == winner.claims.operationID)
+        await #expect(throws: ExperimentalIdentityWitness.Failure.self) { try await witness.admit(loser) }
+        let changedRetry = try ExperimentalIdentityTransition.issue(authority: authority, claims: .init(
+            version: 1, operationID: winner.claims.operationID, networkID: network, environment: "test",
+            oldDigest: oldDigest, newDigest: loser.claims.newDigest, oldGeneration: 0, newGeneration: 1))
+        await #expect(throws: ExperimentalIdentityWitness.Failure.self) { try await witness.admit(changedRetry) }
+    }
+
     @Test("Baseline enrollment requires an explicit new authority and independent witness")
     func baselineEnrollmentLifecycleModel() throws {
         enum Failure: Error { case missingBaseline, mismatch, notNew }

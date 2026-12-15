@@ -81,6 +81,35 @@ struct ExperimentalIdentityTransition: Codable, Sendable {
     }
 }
 
+/// In-process model only. It is not a durable or independently trusted witness.
+actor ExperimentalIdentityWitness {
+    enum Failure: Error { case conflict }
+    private let expectedKey: Data
+    private let networkID: NetworkID
+    private let environment: String
+    private let oldDigest: Data
+    private let generation: UInt64
+    private var pending: (operationID: UUID, newDigest: Data)?
+
+    init(expectedKey: Data, networkID: NetworkID, environment: String, oldDigest: Data, generation: UInt64) {
+        self.expectedKey = expectedKey; self.networkID = networkID; self.environment = environment
+        self.oldDigest = oldDigest; self.generation = generation
+    }
+
+    func admit(_ transition: ExperimentalIdentityTransition) throws -> UUID {
+        try transition.verify(expectedKey: expectedKey, networkID: networkID, environment: environment,
+                              oldDigest: oldDigest, oldGeneration: generation)
+        let operation = transition.claims.operationID
+        let digest = transition.claims.newDigest
+        if let pending {
+            guard pending.operationID == operation, pending.newDigest == digest else { throw Failure.conflict }
+        } else {
+            pending = (operation, digest)
+        }
+        return operation
+    }
+}
+
 /// File experiment only. The caller supplies a trusted baseline and must
 /// coordinate access and provide any required durability guarantees.
 enum ExperimentalIdentityFiles {
