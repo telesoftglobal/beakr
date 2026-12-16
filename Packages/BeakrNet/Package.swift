@@ -79,6 +79,10 @@ let package = Package(
             name: "BeakrNetTestSupport",
             dependencies: ["BeakrNetCore"]
         ),
+        .target(
+            name: "BeakrNetExperimentalSupport",
+            dependencies: ["BeakrNetCore", "BeakrNetAuthority"]
+        ),
         .executableTarget(
             name: "BeakrNetHandoffLab",
             dependencies: ["BeakrNetCore", "BeakrNetTestSupport"]
@@ -101,11 +105,11 @@ let package = Package(
         ),
         .executableTarget(
             name: "BeakrNetIdentityFixture",
-            dependencies: ["BeakrNetAuthority"]
+            dependencies: ["BeakrNetExperimentalSupport"]
         ),
         .testTarget(
             name: "BeakrNetCoreTests",
-            dependencies: ["BeakrNetCore", "BeakrNetSecurity", "BeakrNetAuthority", "BeakrNetRelayTransport", "BeakrNetTestSupport"]
+            dependencies: ["BeakrNetCore", "BeakrNetSecurity", "BeakrNetAuthority", "BeakrNetRelayTransport", "BeakrNetTestSupport", "BeakrNetExperimentalSupport"]
         ),
         .testTarget(
             name: "BeakrNetControlTests",

@@ -1,5 +1,5 @@
 import Foundation
-import BeakrNetAuthority
+import BeakrNetExperimentalSupport
 
 // Disposable test helper. Never pass live authority data to this executable.
 let arguments = Array(CommandLine.arguments.dropFirst())

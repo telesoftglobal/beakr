@@ -20,7 +20,7 @@ struct AuthorityOwnershipLocation: Sendable {
 
 /// Prototype advisory lease for cooperating authority writers. Not connected to
 /// production authority startup. Older binaries cannot be excluded by this lock.
-final class AuthorityLedgerLease: Sendable {
+package final class AuthorityLedgerLease: Sendable {
     enum Failure: Error, Equatable { case alreadyOwned, invalidLockFile, system(Int32) }
 
     private let descriptor: Int32
@@ -37,7 +37,7 @@ final class AuthorityLedgerLease: Sendable {
         return root.appendingPathComponent(".authority-\(profileID.rawValue.uuidString.lowercased()).owner.lock")
     }
 
-    init(lockURL: URL) throws {
+    package init(lockURL: URL) throws {
         let fd = lockURL.withUnsafeFileSystemRepresentation { path in
             guard let path else { return Int32(-1) }
             return Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, mode_t(0o600))

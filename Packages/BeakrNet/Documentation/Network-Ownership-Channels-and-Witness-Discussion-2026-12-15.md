@@ -187,3 +187,15 @@ The existing witness work is disposable experimentation: signed identity and tra
 - How are witness enrollment, independent custody, recovery, revocation, request authentication and protection against rollback established without making a private-area network depend on an always-online central service?
 
 Work through one small example—an owner using two devices, a long-lived channel with a delegated service host, and an optional witness—before choosing wire formats or storage. Trace initial enrollment, normal offline use, a host handoff, a lost owner device and restoration from an older backup. Keep those explorations separate from live authority and Keychain data.
+
+## Existing messaging code: initial fit check
+
+The current data protocol already defines typed operations, message/request/response kinds, correlation IDs, optional idempotency keys and deadlines, with a bounded binary body. The context channel store retains received records with network, source, channel and message identifiers and a receive time; its present implementation uses a bounded local snapshot. These are potential building blocks, not a completed Witness Service or an IMAP implementation.
+
+The reviewed data-message and channel-record structures do not themselves define MIME attachments, a witness-object mailbox, host/co-host history transfer, or retrieval of missing witness records. In application code, names such as `attachmentID` also describe attaching a local store to a runtime and should not be mistaken for a message file attachment. The proposed use of ordinary messages therefore needs a concrete object format, authorization and delivery/retrieval behavior before existing code can be judged sufficient. The storage format and any cross-platform interchange format remain open decisions.
+
+## Existing messaging code: initial fit check
+
+The current data protocol already defines typed operations, message/request/response kinds, correlation IDs, optional idempotency keys and deadlines, with a bounded binary body. The context channel store retains received records with network, source, channel and message identifiers and a receive time; its present implementation uses a bounded local snapshot. These are potential building blocks, not a completed Witness Service or an IMAP implementation.
+
+The reviewed data-message and channel-record structures do not themselves define MIME attachments, a witness-object mailbox, host/co-host history transfer, or retrieval of missing witness records. In application code, names such as `attachmentID` also describe attaching a local store to a runtime and should not be mistaken for a message file attachment. The proposed use of ordinary messages therefore needs a concrete object format, authorization and delivery/retrieval behavior before existing code can be judged sufficient. The storage format and any cross-platform interchange format remain open decisions.
