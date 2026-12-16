@@ -1442,7 +1442,8 @@ struct AuthorityTrustStateCoordinatorTests {
             try FileManager.default.createDirectory(at: transactionRoot, withIntermediateDirectories: true)
             let transactionWitnessID = UUID()
             func transactionInput(_ challenge: UUID, _ candidate: ExperimentalIdentityTransition,
-                                  signer: CredentialAuthority? = nil, now: Int64 = 0, expires: Int64 = 1_000) throws -> URL {
+                                  signer: CredentialAuthority? = nil, now: Int64 = 0, expires: Int64 = 1_000,
+                                  directory: URL? = nil, epoch: UUID? = nil) throws -> URL {
                 let transitionEncoder = JSONEncoder()
                 transitionEncoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
                 let request = try ExperimentalWitnessRequest.issue(authority: signer ?? oldAuthority, claims: .init(
@@ -1450,11 +1451,11 @@ struct AuthorityTrustStateCoordinatorTests {
                     challenge: challenge, operationID: candidate.claims.operationID,
                     transitionDigest: Data(SHA256.hash(data: try transitionEncoder.encode(candidate)))))
                 let input = ExperimentalIdentityProcessFixture.Input(
-                    directory: transactionRoot, identity: try encoder.encode(request),
+                    directory: directory ?? transactionRoot, identity: try encoder.encode(request),
                     transition: try encoder.encode(candidate), oldDigest: oldDigest, newDigest: candidate.claims.newDigest,
                     oldKey: oldAuthority.publicKeyRepresentation, newKey: newAuthority.publicKeyRepresentation,
                     networkID: network, environment: "test", generation: 0,
-                    nowMilliseconds: now, expiresAtMilliseconds: expires)
+                    nowMilliseconds: now, expiresAtMilliseconds: expires, instanceEpoch: epoch)
                 let url = root.appendingPathComponent("transaction-\(UUID().uuidString).json")
                 try encoder.encode(input).write(to: url)
                 return url
@@ -1583,6 +1584,29 @@ struct AuthorityTrustStateCoordinatorTests {
             #expect(enrollmentWriter.terminationStatus == 0)
             #expect(staleClient.terminationStatus == 1)
             #expect(try runTransaction("transaction-admit", newContext) == 0)
+
+            let epochRoot = root.appendingPathComponent("transaction-epoch", isDirectory: true)
+            try FileManager.default.createDirectory(at: epochRoot, withIntermediateDirectories: true)
+            let firstEpoch = UUID()
+            let secondEpoch = UUID()
+            let firstChallenge = UUID()
+            let firstEpochInput = try transactionInput(firstChallenge, transition, directory: epochRoot, epoch: firstEpoch)
+            #expect(try runTransaction("transaction-init", firstEpochInput) == 0)
+            #expect(try runTransaction("transaction-issue", firstEpochInput) == 0)
+            #expect(try runTransaction("transaction-admit", firstEpochInput) == 0)
+            let abandonedChallenge = UUID()
+            let oldEpochInput = try transactionInput(abandonedChallenge, transition, directory: epochRoot, epoch: firstEpoch)
+            let sameChallengeNewEpoch = try transactionInput(abandonedChallenge, transition, directory: epochRoot, epoch: secondEpoch)
+            #expect(try runTransaction("transaction-issue", oldEpochInput) == 0)
+            #expect(try runTransaction("transaction-restart", sameChallengeNewEpoch) == 0)
+            #expect(try runTransaction("transaction-restart", sameChallengeNewEpoch) == 1)
+            #expect(try runTransaction("transaction-restart", oldEpochInput) == 1)
+            #expect(try runTransaction("transaction-admit", oldEpochInput) == 1)
+            #expect(try runTransaction("transaction-admit", sameChallengeNewEpoch) == 1)
+            let freshEpochInput = try transactionInput(UUID(), transition, directory: epochRoot, epoch: secondEpoch)
+            #expect(try runTransaction("transaction-issue", freshEpochInput) == 0)
+            #expect(try runTransaction("transaction-admit", freshEpochInput) == 0)
+            #expect(try runTransaction("transaction-admit", freshEpochInput) == 1)
         }
         #endif
     }

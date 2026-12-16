@@ -40,6 +40,8 @@ do {
         try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "init")
     case "transaction-issue":
         try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "issue")
+    case "transaction-restart":
+        try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "restart")
     case "transaction-admit":
         try ExperimentalIdentityProcessFixture.challengeTransaction(input, mode: "admit")
     case "transaction-replace-enrollment":

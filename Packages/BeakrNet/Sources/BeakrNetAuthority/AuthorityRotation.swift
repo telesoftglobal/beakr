@@ -275,14 +275,16 @@ package enum ExperimentalIdentityProcessFixture {
         package let generation: UInt64
         package let nowMilliseconds: Int64
         package let expiresAtMilliseconds: Int64
+        package let instanceEpoch: UUID?
 
         package init(directory: URL, identity: Data, transition: Data, oldDigest: Data, newDigest: Data,
                      oldKey: Data, newKey: Data, networkID: NetworkID, environment: String, generation: UInt64,
-                     nowMilliseconds: Int64 = 0, expiresAtMilliseconds: Int64 = 1_000) {
+                     nowMilliseconds: Int64 = 0, expiresAtMilliseconds: Int64 = 1_000, instanceEpoch: UUID? = nil) {
             self.directory = directory; self.identity = identity; self.transition = transition
             self.oldDigest = oldDigest; self.newDigest = newDigest; self.oldKey = oldKey; self.newKey = newKey
             self.networkID = networkID; self.environment = environment; self.generation = generation
             self.nowMilliseconds = nowMilliseconds; self.expiresAtMilliseconds = expiresAtMilliseconds
+            self.instanceEpoch = instanceEpoch
         }
     }
 
@@ -411,6 +413,7 @@ package enum ExperimentalIdentityProcessFixture {
         }
         // UUIDs and hex digests are canonical alphabets, not arbitrary SQL input.
         let challengeID = challenge.uuidString.lowercased()
+        let epoch = input.instanceEpoch?.uuidString.lowercased() ?? "fixture-default"
         let operation = transition.claims.operationID.uuidString.lowercased()
         let digest = transition.claims.newDigest.map { String(format: "%02x", $0) }.joined()
         if mode == "init" {
@@ -418,7 +421,19 @@ package enum ExperimentalIdentityProcessFixture {
                 environment: input.environment, authorityKey: input.oldKey,
                 baselineDigest: input.oldDigest, baselineGeneration: input.generation)
             let encoded = try JSONEncoder().encode(enrollment).base64EncodedString()
-            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL, expires INTEGER NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), observed INTEGER NOT NULL); INSERT INTO enrollment VALUES ('\(encoded)'); INSERT INTO clock VALUES (1, \(input.nowMilliseconds))")
+            try execute("CREATE TABLE enrollment (value TEXT NOT NULL); CREATE TABLE challenges (id TEXT PRIMARY KEY, used INTEGER NOT NULL, expires INTEGER NOT NULL, epoch TEXT NOT NULL); CREATE TABLE pending (singleton INTEGER PRIMARY KEY CHECK(singleton=1), operation TEXT NOT NULL, digest TEXT NOT NULL); CREATE TABLE clock (singleton INTEGER PRIMARY KEY CHECK(singleton=1), observed INTEGER NOT NULL); CREATE TABLE instance (singleton INTEGER PRIMARY KEY CHECK(singleton=1), epoch TEXT NOT NULL); CREATE TABLE epoch_history (epoch TEXT PRIMARY KEY); INSERT INTO enrollment VALUES ('\(encoded)'); INSERT INTO clock VALUES (1, \(input.nowMilliseconds)); INSERT INTO instance VALUES (1, '\(epoch)'); INSERT INTO epoch_history VALUES ('\(epoch)')")
+            return
+        }
+        if mode == "restart" {
+            guard input.instanceEpoch != nil else { throw Failure.invalidInput }
+            try execute("BEGIN IMMEDIATE")
+            var restarted = false
+            defer { if !restarted { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+            guard try textValue("SELECT epoch FROM instance WHERE singleton=1") != epoch else { throw Failure.conflict }
+            try execute("INSERT INTO epoch_history VALUES ('\(epoch)')")
+            try execute("UPDATE instance SET epoch='\(epoch)' WHERE singleton=1")
+            try execute("COMMIT")
+            restarted = true
             return
         }
         if mode == "issue" {
@@ -426,9 +441,10 @@ package enum ExperimentalIdentityProcessFixture {
             try execute("BEGIN IMMEDIATE")
             var issued = false
             defer { if !issued { _ = sqlite3_exec(database, "ROLLBACK", nil, nil, nil) } }
+            guard try textValue("SELECT epoch FROM instance WHERE singleton=1") == epoch else { throw Failure.conflict }
             guard input.nowMilliseconds >= (try scalar("SELECT observed FROM clock WHERE singleton=1")) else { throw Failure.conflict }
             try execute("UPDATE clock SET observed=\(input.nowMilliseconds) WHERE singleton=1")
-            try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0, \(input.expiresAtMilliseconds))")
+            try execute("INSERT INTO challenges VALUES ('\(challengeID)', 0, \(input.expiresAtMilliseconds), '\(epoch)')")
             try execute("COMMIT")
             issued = true
             return
@@ -451,6 +467,7 @@ package enum ExperimentalIdentityProcessFixture {
             return
         }
         guard let enrollmentData = Data(base64Encoded: try textValue("SELECT value FROM enrollment LIMIT 1")) else { throw Failure.invalidInput }
+        guard try textValue("SELECT epoch FROM instance WHERE singleton=1") == epoch else { throw Failure.conflict }
         let enrollment = try JSONDecoder().decode(TransactionEnrollment.self, from: enrollmentData)
         try request.verify(expectedKey: enrollment.authorityKey, witnessID: enrollment.witnessID,
                            networkID: enrollment.networkID, environment: enrollment.environment, transition: transition)
@@ -459,13 +476,13 @@ package enum ExperimentalIdentityProcessFixture {
                               oldGeneration: enrollment.baselineGeneration)
         guard input.nowMilliseconds >= (try scalar("SELECT observed FROM clock WHERE singleton=1")) else { throw Failure.conflict }
         try execute("UPDATE clock SET observed=\(input.nowMilliseconds) WHERE singleton=1")
-        try execute("UPDATE challenges SET used=2 WHERE id='\(challengeID)' AND used=0 AND expires <= \(input.nowMilliseconds)")
+        try execute("UPDATE challenges SET used=2 WHERE id='\(challengeID)' AND epoch='\(epoch)' AND used=0 AND expires <= \(input.nowMilliseconds)")
         if sqlite3_changes(database) == 1 {
             try execute("COMMIT")
             committed = true
             throw Failure.expired
         }
-        try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND used=0 AND expires > \(input.nowMilliseconds)")
+        try execute("UPDATE challenges SET used=1 WHERE id='\(challengeID)' AND epoch='\(epoch)' AND used=0 AND expires > \(input.nowMilliseconds)")
         guard sqlite3_changes(database) == 1 else { throw Failure.conflict }
         let count = try scalar("SELECT COUNT(*) FROM pending")
         if count == 0 {
