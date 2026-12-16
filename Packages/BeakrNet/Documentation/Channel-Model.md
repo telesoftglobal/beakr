@@ -2,6 +2,8 @@
 
 BeakrNet separates message meaning from delivery constraints and transport mechanics. This lets the same Control message travel over LAN, relay, WatchConnectivity, or Bluetooth Low Energy without becoming a different kind of message.
 
+For the December 15 exploratory discussion of network ownership, long-lived channels, services and an optional witness, see [Network ownership, channels and witness service](Network-Ownership-Channels-and-Witness-Discussion-2026-12-15.md).
+
 ## One or more channels and multiple networks — December 1, 2026
 
 The agreed product direction is for R1.1 to operate with one or more logical
