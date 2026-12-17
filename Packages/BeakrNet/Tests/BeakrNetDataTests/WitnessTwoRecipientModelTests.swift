@@ -142,4 +142,49 @@ struct WitnessTwoRecipientModelTests {
         #expect(incomplete.obligations.isEmpty)
     }
 
+
+    @Test("Recovery accepts only an authentic plan for the expected network and assignments")
+    func authenticatedRecipientPlan() throws {
+        struct Assignment: Codable, Equatable { let node: UUID; let assignment: UUID }
+        struct Claims: Codable {
+            let version: Int
+            let network: UUID
+            let object: UUID
+            let digest: Data
+            let assignments: [Assignment]
+        }
+        struct SignedPlan: Codable { let claims: Data; let signature: Data }
+        let network = UUID(), object = UUID(), digest = Data(SHA256.hash(data: Data("object".utf8)))
+        let assignments = [Assignment(node: UUID(), assignment: UUID()), Assignment(node: UUID(), assignment: UUID())]
+        let key = Curve25519.Signing.PrivateKey()
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let claims = Claims(version: 1, network: network, object: object, digest: digest, assignments: assignments)
+        let bytes = try encoder.encode(claims)
+        let signed = SignedPlan(claims: bytes, signature: try key.signature(for: bytes))
+        func accepted(_ plan: SignedPlan, expectedNetwork: UUID, active: [Assignment]) throws -> Bool {
+            guard key.publicKey.isValidSignature(plan.signature, for: plan.claims) else { return false }
+            let decoded = try JSONDecoder().decode(Claims.self, from: plan.claims)
+            return decoded.version == 1 && decoded.network == expectedNetwork && decoded.object == object &&
+                decoded.digest == digest && decoded.assignments == active
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("plan.json")
+        try encoder.encode(signed).write(to: url, options: .atomic)
+        let restored = try JSONDecoder().decode(SignedPlan.self, from: Data(contentsOf: url))
+        #expect(try accepted(restored, expectedNetwork: network, active: assignments))
+        #expect(try !accepted(restored, expectedNetwork: UUID(), active: assignments))
+        #expect(try !accepted(restored, expectedNetwork: network, active: [assignments[0]]))
+        let reassigned = [assignments[0], Assignment(node: assignments[1].node, assignment: UUID())]
+        #expect(try !accepted(restored, expectedNetwork: network, active: reassigned))
+        let changed = Claims(version: 1, network: network, object: object, digest: digest, assignments: [assignments[0]])
+        let tampered = SignedPlan(claims: try encoder.encode(changed), signature: signed.signature)
+        #expect(try !accepted(tampered, expectedNetwork: network, active: [assignments[0]]))
+        let otherKey = Curve25519.Signing.PrivateKey()
+        let forged = SignedPlan(claims: bytes, signature: try otherKey.signature(for: bytes))
+        #expect(try !accepted(forged, expectedNetwork: network, active: assignments))
+    }
+
 }
