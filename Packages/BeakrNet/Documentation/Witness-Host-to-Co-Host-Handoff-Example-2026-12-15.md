@@ -161,3 +161,15 @@ A disposable test should first cover independent recipient outcomes, an expired 
 ### Disposable two-recipient model result
 
 `WitnessTwoRecipientModelTests` models independent recipient states in a test-only JSON fixture. It reopens the fixture after one receipt, expires an actual Data queue attempt, makes a new attempt with a different message ID, models a second sender forwarding identical content, and checks duplicate/wrong-object receipts and a separate revocation case. The test passes. Its object deduplication, receipt acceptance and revocation are simple test-local assumptions; they do not authenticate senders or receipts, implement a service, prove crash-safe updates, or establish that the current shared store supports these operations. Reopening test files within one process is not a process-crash or power-loss test.
+
+### Interrupted obligation creation: disposable model
+
+A test-local fixture stores a synthetic object together with an intended-recipient plan, then simulates stopping before any obligations have been added. After reopening the fixture in the same process, a reconstruction step creates the two missing obligations. Repeating the step preserves already satisfied and revoked states. A fixture containing the object without a recipient plan cannot identify which obligations are missing. This illustrates why recovery needs a retained, authoritative basis for the recipient set; merely retaining the object is insufficient.
+
+The fixture assumes its saved plan is correct and authorized. It does not decide how a plan is authenticated, versioned, changed for reassignment or revocation, or recovered if the object and plan themselves are only partly written. Its reconstruction and JSON snapshot are test-only, not existing shared-store behavior; it does not launch or kill a process or prove power-loss durability. A real design must also keep completion and revocation evidence from being overwritten or recreated as outstanding during recovery.
+
+### Interrupted obligation creation: disposable model
+
+A test-local fixture stores a synthetic object together with an intended-recipient plan, then simulates stopping before any obligations have been added. After reopening the fixture in the same process, a reconstruction step creates the two missing obligations. Repeating the step preserves already satisfied and revoked states. A fixture containing the object without a recipient plan cannot identify which obligations are missing. This illustrates why recovery needs a retained, authoritative basis for the recipient set; merely retaining the object is insufficient.
+
+The fixture assumes its saved plan is correct and authorized. It does not decide how a plan is authenticated, versioned, changed for reassignment or revocation, or recovered if the object and plan themselves are only partly written. Its reconstruction and JSON snapshot are test-only, not existing shared-store behavior; it does not launch or kill a process or prove power-loss durability. A real design must also keep completion and revocation evidence from being overwritten or recreated as outstanding during recovery.

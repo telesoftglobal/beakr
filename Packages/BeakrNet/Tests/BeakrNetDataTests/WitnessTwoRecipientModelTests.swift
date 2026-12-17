@@ -90,4 +90,56 @@ struct WitnessTwoRecipientModelTests {
         #expect(try reload().states[second.rawValue] == .revoked)
         await queue.retire()
     }
+
+    @Test("A saved recipient plan can reconstruct missing obligations after reopening")
+    func interruptedObligationCreation() throws {
+        struct Plan: Codable {
+            let objectID: UUID
+            let body: Data
+            let recipients: [UUID]
+        }
+        struct State: Codable {
+            var plan: Plan
+            var obligations: [UUID: HandoffFixture.Status]
+            mutating func recover() {
+                for recipient in plan.recipients where obligations[recipient] == nil {
+                    obligations[recipient] = .outstanding
+                }
+            }
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("interrupted-fixture.json")
+        let first = UUID(), second = UUID()
+        let plan = Plan(objectID: UUID(), body: Data("synthetic object".utf8), recipients: [first, second])
+        func save(_ value: State) throws { try JSONEncoder().encode(value).write(to: url, options: .atomic) }
+        func reopen() throws -> State { try JSONDecoder().decode(State.self, from: Data(contentsOf: url)) }
+
+        // Simulate a stop after the object and recipient plan, but before obligations.
+        try save(State(plan: plan, obligations: [:]))
+        var recovered = try reopen()
+        #expect(recovered.obligations.isEmpty)
+        recovered.recover()
+        #expect(recovered.obligations[first] == .outstanding)
+        #expect(recovered.obligations[second] == .outstanding)
+        try save(recovered)
+
+        // Repeating recovery must preserve completed and revoked states.
+        recovered.obligations[first] = .satisfied
+        recovered.obligations[second] = .revoked
+        try save(recovered)
+        var again = try reopen()
+        again.recover()
+        #expect(again.obligations[first] == .satisfied)
+        #expect(again.obligations[second] == .revoked)
+        #expect(again.plan.objectID == plan.objectID && again.plan.body == plan.body)
+
+        // A saved object without a recipient plan does not identify missing work.
+        let noRecipients = Plan(objectID: plan.objectID, body: plan.body, recipients: [])
+        var incomplete = State(plan: noRecipients, obligations: [:])
+        incomplete.recover()
+        #expect(incomplete.obligations.isEmpty)
+    }
+
 }
