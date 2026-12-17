@@ -1,0 +1,93 @@
+import Foundation
+import CryptoKit
+import Testing
+import BeakrNetCore
+import BeakrNetData
+
+// A disposable model of proposed obligations; it is not production storage or a protocol.
+private struct HandoffFixture: Codable {
+    enum Status: String, Codable { case outstanding, satisfied, revoked }
+    let objectID: UUID
+    let digest: Data
+    var states: [UUID: Status]
+    mutating func accept(recipient: UUID, object: UUID, digest: Data) -> Bool {
+        guard object == objectID, digest == self.digest, states[recipient] == .outstanding else { return false }
+        states[recipient] = .satisfied
+        return true
+    }
+    mutating func revoke(_ recipient: UUID) {
+        if states[recipient] == .outstanding { states[recipient] = .revoked }
+    }
+}
+
+@Suite("Disposable two-recipient witness model")
+struct WitnessTwoRecipientModelTests {
+    @Test("Independent obligations survive attempt expiry, forwarding and revocation")
+    func twoRecipients() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("fixture.json")
+        let network = NetworkID(), host = NodeID(), first = NodeID(), second = NodeID()
+        let objectID = UUID(), body = Data("synthetic witness object".utf8)
+        let digest = Data(SHA256.hash(data: body))
+        var fixture = HandoffFixture(objectID: objectID, digest: digest,
+            states: [first.rawValue: .outstanding, second.rawValue: .outstanding])
+        func save(_ value: HandoffFixture) throws { try JSONEncoder().encode(value).write(to: url, options: .atomic) }
+        func reload() throws -> HandoffFixture { try JSONDecoder().decode(HandoffFixture.self, from: Data(contentsOf: url)) }
+        try save(fixture)
+        let acceptedFirst = fixture.accept(recipient: first.rawValue, object: objectID, digest: digest)
+        let duplicateFirst = fixture.accept(recipient: first.rawValue, object: objectID, digest: digest)
+        let wrongObject = fixture.accept(recipient: second.rawValue, object: UUID(), digest: digest)
+        #expect(acceptedFirst && !duplicateFirst && !wrongObject)
+        try save(fixture)
+
+        let now = Date(timeIntervalSince1970: 1_000), expiry = Date(timeIntervalSince1970: 1_060)
+        let data = DataMessage(kind: .message, operation: .init(namespace: "test.witness", name: "deliver", version: 1),
+            correlationID: DataCorrelationID(), body: body)
+        let codec = DataCodec(), session = SessionID()
+        let attempt = try codec.makeEnvelope(for: data, networkID: network, sessionID: session, sourceNodeID: host,
+            destinationNodeID: second, sequenceNumber: 1, createdAt: now,
+            deliveryPolicy: .init(durability: .durable, expiresAt: expiry))
+        let queue = try await PersistentDataState.open(fileURL: root.appendingPathComponent("queue.json"), now: now)
+        try await queue.enqueue(attempt, now: now)
+        #expect(try await queue.pending(now: expiry).isEmpty)
+        fixture = try reload()
+        #expect(fixture.states[first.rawValue] == .satisfied)
+        #expect(fixture.states[second.rawValue] == .outstanding)
+        let retry = try codec.makeEnvelope(for: data, networkID: network, sessionID: session, sourceNodeID: host,
+            destinationNodeID: second, sequenceNumber: 2, createdAt: expiry,
+            deliveryPolicy: .init(durability: .durable, expiresAt: expiry.addingTimeInterval(60)))
+        #expect(retry.messageID != attempt.messageID)
+        try await queue.enqueue(retry, now: expiry)
+        #expect(try codec.decode(envelope: retry).body == body)
+
+        // Model a verified copy forwarded by another authorized co-host. Object-level
+        // deduplication here is fixture behavior, not a property of ContextChannelStore.
+        let forwarded = try codec.makeEnvelope(for: data, networkID: network, sessionID: SessionID(), sourceNodeID: first,
+            destinationNodeID: second, sequenceNumber: 1, createdAt: expiry,
+            deliveryPolicy: .init(durability: .durable, expiresAt: expiry.addingTimeInterval(60)))
+        #expect(forwarded.messageID != retry.messageID)
+        #expect(try codec.decode(envelope: forwarded).body == body)
+        var received: [UUID: Data] = [:]
+        for candidate in [retry, forwarded] {
+            let receivedBody = try codec.decode(envelope: candidate).body
+            if let existing = received[objectID] { #expect(existing == receivedBody) }
+            else { received[objectID] = receivedBody }
+        }
+        #expect(received.count == 1)
+        let acceptedSecond = fixture.accept(recipient: second.rawValue, object: objectID, digest: digest)
+        #expect(acceptedSecond)
+        try save(fixture)
+        #expect(try reload().states[second.rawValue] == .satisfied)
+
+        var revoked = HandoffFixture(objectID: objectID, digest: digest,
+            states: [first.rawValue: .satisfied, second.rawValue: .outstanding])
+        revoked.revoke(second.rawValue)
+        let acceptedAfterRevocation = revoked.accept(recipient: second.rawValue, object: objectID, digest: digest)
+        #expect(!acceptedAfterRevocation)
+        try save(revoked)
+        #expect(try reload().states[second.rawValue] == .revoked)
+        await queue.retire()
+    }
+}
