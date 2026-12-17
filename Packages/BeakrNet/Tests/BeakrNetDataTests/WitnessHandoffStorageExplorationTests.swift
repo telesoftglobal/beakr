@@ -142,4 +142,68 @@ struct WitnessHandoffStorageExplorationTests {
         #expect(try await reopened.snapshot().count == 1)
     }
 
+
+    @Test("Sender fixture retains an outstanding object until its matching receipt")
+    func senderOutstandingReceipt() async throws {
+        struct ReceiptClaims: Codable {
+            let network: NetworkID
+            let message: MessageID
+            let objectID: UUID
+            let digest: Data
+        }
+        struct Receipt {
+            let claims: Data
+            let signature: Data
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("sender.json")
+        let network = NetworkID(), host = NodeID(), cohost = NodeID()
+        let key = Curve25519.Signing.PrivateKey()
+        let objectID = UUID(), body = Data("synthetic witness object".utf8)
+        let now = Date(timeIntervalSince1970: 1_000)
+        let codec = DataCodec()
+        let message = DataMessage(kind: .message,
+            operation: .init(namespace: "test.witness", name: "deliver", version: 1),
+            correlationID: DataCorrelationID(), body: body)
+        let envelope = try codec.makeEnvelope(for: message, networkID: network, sessionID: SessionID(),
+            sourceNodeID: host, destinationNodeID: cohost, sequenceNumber: 1, createdAt: now,
+            deliveryPolicy: .init(durability: .durable, expiresAt: now.addingTimeInterval(60)))
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        func makeReceipt(object: UUID, digest: Data, signer: Curve25519.Signing.PrivateKey) throws -> Receipt {
+            let bytes = try encoder.encode(ReceiptClaims(network: network, message: envelope.messageID,
+                objectID: object, digest: digest))
+            return Receipt(claims: bytes, signature: try signer.signature(for: bytes))
+        }
+        func accept(_ receipt: Receipt, sender: NodeID, state: PersistentDataState) async throws -> Bool {
+            guard sender == cohost, key.publicKey.isValidSignature(receipt.signature, for: receipt.claims) else { return false }
+            let claims = try JSONDecoder().decode(ReceiptClaims.self, from: receipt.claims)
+            guard claims.network == network, claims.message == envelope.messageID,
+                  claims.objectID == objectID, claims.digest == Data(SHA256.hash(data: body)) else { return false }
+            return try await state.removeOutgoing(matching: envelope) == .removed
+        }
+        let digest = Data(SHA256.hash(data: body))
+        let valid = try makeReceipt(object: objectID, digest: digest, signer: key)
+        let wrongObject = try makeReceipt(object: UUID(), digest: digest, signer: key)
+        let wrongDigest = try makeReceipt(object: objectID, digest: Data(repeating: 0, count: 32), signer: key)
+        let wrongKey = try makeReceipt(object: objectID, digest: digest, signer: Curve25519.Signing.PrivateKey())
+        let sender = try await PersistentDataState.open(fileURL: url, now: now)
+        try await sender.enqueue(envelope, now: now)
+        await sender.retire()
+        let reopened = try await PersistentDataState.open(fileURL: url, now: now)
+        #expect(try await reopened.pending(now: now) == [envelope])
+        #expect(try await !accept(wrongObject, sender: cohost, state: reopened))
+        #expect(try await !accept(wrongDigest, sender: cohost, state: reopened))
+        #expect(try await !accept(wrongKey, sender: cohost, state: reopened))
+        #expect(try await !accept(valid, sender: NodeID(), state: reopened))
+        #expect(try await reopened.pending(now: now) == [envelope])
+        #expect(try await accept(valid, sender: cohost, state: reopened))
+        #expect(try await !accept(valid, sender: cohost, state: reopened))
+        await reopened.retire()
+        let final = try await PersistentDataState.open(fileURL: url, now: now)
+        #expect(try await final.pending(now: now).isEmpty)
+        await final.retire()
+    }
+
 }
