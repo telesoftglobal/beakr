@@ -206,4 +206,49 @@ struct WitnessHandoffStorageExplorationTests {
         await final.retire()
     }
 
+
+    @Test("Expiry evidence depends on recording the obligation before queue cleanup")
+    func senderExpiryEvidence() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let network = NetworkID(), host = NodeID(), cohost = NodeID()
+        let contextID = ContextID(), storeID = StoreID()
+        let now = Date(timeIntervalSince1970: 1_000), expiry = Date(timeIntervalSince1970: 1_060)
+        let message = DataMessage(kind: .message,
+            operation: .init(namespace: "test.witness", name: "deliver", version: 1),
+            correlationID: DataCorrelationID(), body: Data("synthetic object".utf8))
+        let envelope = try DataCodec().makeEnvelope(for: message, networkID: network, sessionID: SessionID(),
+            sourceNodeID: host, destinationNodeID: cohost, sequenceNumber: 1, createdAt: now,
+            deliveryPolicy: .init(durability: .durable, expiresAt: expiry))
+
+        let recordedURL = root.appendingPathComponent("recorded.json")
+        let recorded = try await PersistentDataState.open(fileURL: recordedURL, now: now)
+        try await recorded.enqueue(envelope, now: now)
+        #expect(try await recorded.recordExpiryObligation(matching: envelope, contextID: contextID,
+            messageStoreID: storeID, now: now) == .notExpired)
+        #expect(try await recorded.recordExpiryObligation(matching: envelope, contextID: contextID,
+            messageStoreID: storeID, now: expiry) == .recorded)
+        await recorded.retire()
+        let restored = try await PersistentDataState.open(fileURL: recordedURL, now: expiry)
+        #expect(try await restored.pending(now: expiry).isEmpty)
+        let obligations = await restored.recordedExpiryObligations()
+        #expect(obligations.count == 1)
+        #expect(obligations.first?.envelope == envelope)
+        #expect(await restored.recordedDeliveryOutcomes().isEmpty)
+        await restored.retire()
+
+        let cleanedURL = root.appendingPathComponent("cleaned.json")
+        let queued = try await PersistentDataState.open(fileURL: cleanedURL, now: now)
+        try await queued.enqueue(envelope, now: now)
+        await queued.retire()
+        // Reopening after expiry filters the envelope before an obligation is recorded.
+        let cleaned = try await PersistentDataState.open(fileURL: cleanedURL, now: expiry)
+        #expect(try await cleaned.pending(now: expiry).isEmpty)
+        #expect(await cleaned.recordedExpiryObligations().isEmpty)
+        #expect(await cleaned.recordedDeliveryOutcomes().isEmpty)
+        #expect(try await cleaned.recordExpiryObligation(matching: envelope, contextID: contextID,
+            messageStoreID: storeID, now: expiry) == .missing)
+        await cleaned.retire()
+    }
+
 }
